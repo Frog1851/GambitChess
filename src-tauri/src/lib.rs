@@ -107,8 +107,15 @@ fn request_play_move(
     fen: String,
     elo: i32,
     time_limit: f64,
+    max_delay: Option<f64>,
 ) {
-    state.request_play(request_id, fen, elo, time_limit.max(0.01));
+    state.request_play(
+        request_id,
+        fen,
+        elo,
+        time_limit.max(0.01),
+        max_delay.map(|d| d.clamp(0.05, 1.5)),
+    );
 }
 
 #[tauri::command]

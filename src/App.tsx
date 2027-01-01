@@ -12,6 +12,8 @@ import type {
   AnalysisResult,
   AppSettings,
   Arrow,
+  BannerAction,
+  BannerActionKey,
   BannerState,
   CategoryKey,
   Color,
@@ -22,7 +24,21 @@ import type {
   ReviewSession,
 } from './types';
 import { START_FEN } from './types';
-import { ACCENT, AMBER, MUTED, RED, normalize_piece_style } from './lib/theme';
+import {
+  ACCENT,
+  AMBER,
+  MUTED,
+  RED,
+  normalizeAccent,
+  normalize_piece_style,
+  normalizeUiTheme,
+} from './lib/theme';
+import {
+  getTimeControl,
+  normalizeTimeControlId,
+  scaledEngineDelayCap,
+  scaledEngineMoveTime,
+} from './lib/timeControl';
 import {
   CATEGORIES,
   CATEGORY_ORDER,
@@ -84,8 +100,10 @@ const ENGINE_MOVE_TIME = 0.8;
 const SIDEBAR_WIDTH = 384;
 const START_CARD_WIDTH = 440;
 const INTRO_ANIM_MS = 350;
+const EXIT_ANIM_MS = 330;
 const MOVES_INTRO_OFFSET = 36;
 const EASE_OUT_CUBIC = 'cubic-bezier(0.215, 0.61, 0.355, 1)';
+const EXIT_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
 const BOARD_ANIMATION_GUARD_MS = 220;
 
 const PIECE_VALUES: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
@@ -101,7 +119,16 @@ const DEFAULT_SETTINGS: AppSettings = {
   arrows: true,
   boardTheme: 'classic',
   pieceStyle: 'classic',
+  timeControl: 'none',
+  uiTheme: 'dark',
+  accent: 'green',
 };
+
+function applyUiAppearance(themeId: string, accentId: string) {
+  const root = document.documentElement;
+  root.dataset.uiTheme = normalizeUiTheme(themeId);
+  root.dataset.accent = normalizeAccent(accentId);
+}
 
 type Phase = 'start' | 'game';
 type EngineState = 'starting' | 'ready' | 'failed';
@@ -113,6 +140,9 @@ interface BarInfo {
   status: string | null;
   statusKind: StatusKind;
   material: number;
+  clockMs: number | null;
+  clockActive: boolean;
+  clockTitle: string;
 }
 
 interface IntroState {
@@ -214,10 +244,17 @@ export default function App() {
   pgnOpenRef.current = pgnOpen;
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastIdRef = useRef(0);
+  const dismissToast = useCallback((id: number) => {
+    setToast((prev) => (prev && prev.id === id ? null : prev));
+  }, []);
   const [intro, setIntro] = useState<IntroState | null>(null);
   const introRef = useRef<{ animations: Animation[]; finished: boolean } | null>(null);
   const introTimerRef = useRef<number | null>(null);
   const introFadeTimerRef = useRef<number | null>(null);
+  const [startExitNonce, setStartExitNonce] = useState<number | null>(null);
+  const [bannerExit, setBannerExit] = useState<BannerState | null>(null);
+  const exitingStartRef = useRef(false);
+  const startExitRef = useRef<{ animations: Animation[]; timer: number | null } | null>(null);
   const [boardGeom, setBoardGeom] = useState({ left: 0, size: 0 });
 
   // ---- Модель (мутабельные ссылки, как в оригинальном Qt-приложении) ----
@@ -252,7 +289,7 @@ export default function App() {
     arrowsCurrent: boolean;
     needsBadge: boolean;
     needsRender: boolean;
-    toast: { text: string; kind: ToastKind; duration: number } | null;
+    toast: { text: string; kind: ToastKind } | null;
   }>({
     fens: new Set<string>(),
     arrowsCurrent: false,
@@ -269,7 +306,9 @@ export default function App() {
   const playCardSlotRef = useRef<HTMLDivElement>(null);
   const overlayCardRef = useRef<HTMLDivElement>(null);
   const startCardRef = useRef<HTMLDivElement>(null);
+  const exitStartCardRef = useRef<HTMLDivElement>(null);
   const handlersRef = useRef<Record<string, (...args: never[]) => void>>({});
+  const tickClockRef = useRef<() => void>(() => {});
 
   // ======================================================================
   // Вспомогательные функции модели
@@ -284,9 +323,9 @@ export default function App() {
     setModeState(m);
   }
 
-  function showToast(text: string, kind: ToastKind = 'info', duration = 3200) {
+  function showToast(text: string, kind: ToastKind = 'info') {
     toastIdRef.current += 1;
-    setToast({ id: toastIdRef.current, text, kind, duration });
+    setToast({ id: toastIdRef.current, text, kind });
   }
 
   function playBoard(): Chess {
@@ -516,7 +555,7 @@ export default function App() {
     if (arrowsCurrent) applyArrows();
     if (needsBadge) applyMoveBadge();
     if (needsRender) rerender();
-    if (toast) showToast(toast.text, toast.kind, toast.duration);
+    if (toast) showToast(toast.text, toast.kind);
   }
 
   function finishBoardAnimationWindow() {
@@ -639,7 +678,7 @@ export default function App() {
       review.batchErrorText = 'Анализ недоступен — проверьте движок';
     }
     rerender();
-    showToast(analysisErrorRef.current, 'error', 4500);
+    showToast(analysisErrorRef.current, 'error');
   }
 
   function handlePlayEngineReady(info: EngineInfo) {
@@ -660,7 +699,7 @@ export default function App() {
       playRef.current.engineError = true;
     }
     rerender();
-    showToast(playErrorRef.current, 'error', 4500);
+    showToast(playErrorRef.current, 'error');
   }
 
   function handleAnalysisReady(raw: AnalysisResult) {
@@ -693,12 +732,11 @@ export default function App() {
       deferredAnalysisRef.current.toast = {
         text: `Ошибка анализа: ${payload.message}`,
         kind: 'error',
-        duration: 3800,
       };
       return;
     }
     if (isCurrent) refreshEvalAndArrows();
-    showToast(`Ошибка анализа: ${payload.message}`, 'error', 3800);
+    showToast(`Ошибка анализа: ${payload.message}`, 'error');
   }
 
   function handleBatchProgress(payload: BatchProgressPayload) {
@@ -767,6 +805,97 @@ export default function App() {
   }
 
   // ======================================================================
+  // Шахматные часы
+  // ======================================================================
+  /** Списывает прошедшее время с активной стороны; возвращает цвет, у которого упал флаг. */
+  function settleActiveClock(now: number): Color | null {
+    const play = playRef.current;
+    if (play.timeInitialMs <= 0 || !play.clockRunning || play.over) {
+      play.lastTickMs = now;
+      return null;
+    }
+    const elapsed = Math.max(0, now - play.lastTickMs);
+    play.lastTickMs = now;
+    const active = playBoard().turn();
+    if (active === 'w') {
+      play.whiteMs = Math.max(0, play.whiteMs - elapsed);
+      if (play.whiteMs <= 0) {
+        play.whiteMs = 0;
+        play.clockRunning = false;
+        return 'w';
+      }
+    } else {
+      play.blackMs = Math.max(0, play.blackMs - elapsed);
+      if (play.blackMs <= 0) {
+        play.blackMs = 0;
+        play.clockRunning = false;
+        return 'b';
+      }
+    }
+    return null;
+  }
+
+  function handleFlagFall(flagged: Color) {
+    const play = playRef.current;
+    if (play.over) return;
+    if (flagged === 'w') play.whiteMs = 0;
+    else play.blackMs = 0;
+    play.over = true;
+    play.thinking = false;
+    play.requestId += 1;
+    play.clockRunning = false;
+    play.timeForfeit = flagged;
+    const winner: Color = flagged === 'w' ? 'b' : 'w';
+    const result = winner === 'w' ? '1-0' : '0-1';
+    const won = winner === play.humanColor;
+    play.result = result;
+    play.resultKind = won ? 'win' : 'lose';
+    play.resultTitle = won ? 'Победа по времени' : 'Поражение по времени';
+    const who = flagged === play.humanColor ? 'Ваше время истекло' : 'Время Stockfish истекло';
+    play.resultSubtitle = `${who} · ${resultDescription(result)}`;
+    soundsRef.current?.play('game-end');
+    if (modeRef.current === 'play') {
+      refreshPositionView(true);
+    }
+    rerender();
+  }
+
+  function tickClock() {
+    const play = playRef.current;
+    const now = performance.now();
+    if (
+      phaseRef.current !== 'game' ||
+      modeRef.current !== 'play' ||
+      play.over ||
+      play.engineError ||
+      play.timeInitialMs <= 0 ||
+      !play.clockRunning ||
+      introRef.current !== null
+    ) {
+      play.lastTickMs = now;
+      return;
+    }
+    const flagged = settleActiveClock(now);
+    if (flagged) {
+      handleFlagFall(flagged);
+      return;
+    }
+    rerender();
+  }
+
+  function engineTiming(play: PlaySession): { moveTime: number; delayCap: number | null } {
+    const preset = getTimeControl(play.timeControlId);
+    if (preset.category !== 'bullet' && preset.category !== 'blitz') {
+      return { moveTime: ENGINE_MOVE_TIME, delayCap: null };
+    }
+    const remaining = engineColor(play) === 'w' ? play.whiteMs : play.blackMs;
+    return {
+      moveTime: scaledEngineMoveTime(preset.category, remaining, ENGINE_MOVE_TIME),
+      delayCap: scaledEngineDelayCap(preset.category, remaining),
+    };
+  }
+
+  // ======================================================================
   // Игровой режим
   // ======================================================================
   function ensureEngineTurn() {
@@ -790,8 +919,15 @@ export default function App() {
     if (board.turn() !== engineColor(play)) return;
     play.thinking = true;
     play.requestId += 1;
+    const timing = engineTiming(play);
     api
-      .requestPlayMove(play.requestId, board.fen(), settingsRef.current.elo, ENGINE_MOVE_TIME)
+      .requestPlayMove(
+        play.requestId,
+        board.fen(),
+        settingsRef.current.elo,
+        timing.moveTime,
+        timing.delayCap,
+      )
       .catch(() => {});
     if (modeRef.current === 'play') {
       refreshBoard(true);
@@ -827,6 +963,8 @@ export default function App() {
     play.over = true;
     play.thinking = false;
     play.requestId += 1;
+    play.clockRunning = false;
+    play.lastTickMs = performance.now();
     let title: string;
     let subtitle: string;
     let kind: PlaySession['resultKind'];
@@ -871,6 +1009,14 @@ export default function App() {
 
   function applyPlayMove(move: Move) {
     const play = playRef.current;
+    const now = performance.now();
+    if (play.timeInitialMs > 0) {
+      const flagged = settleActiveClock(now);
+      if (flagged) {
+        handleFlagFall(flagged);
+        return;
+      }
+    }
     const board = playBoard();
     const humanMoved = board.turn() === play.humanColor;
     const record = makeRecord(board, move);
@@ -879,6 +1025,11 @@ export default function App() {
     movesVersionRef.current += 1;
     play.requestId += 1;
     play.thinking = false;
+    if (play.timeInitialMs > 0) {
+      if (record.turnBefore === 'w') play.whiteMs += play.timeIncrementMs;
+      else play.blackMs += play.timeIncrementMs;
+      play.lastTickMs = now;
+    }
     play.over = getOutcomeClaimDraw(board) !== null;
     // Терминальную позицию проверяем только для нового FEN, а не для всей истории.
     seedTerminalFen(record.fenAfter);
@@ -944,16 +1095,29 @@ export default function App() {
     }
     // Анимация завершена — применяем накопленные результаты анализа одним разом.
     finishBoardAnimationWindow();
+    // После расстановки фигур (реванш / новая партия) запускаем отложенный
+    // первый ход Stockfish, если игрок выбрал чёрные.
+    flushPendingFirstEngineMove();
   }
 
-  function newPlayGame() {
+  function newPlayGame(options?: { rematch?: boolean }) {
+    if (exitingStartRef.current) return;
     const settings = settingsRef.current;
-    const side = settings.humanColor;
+    const previous = playRef.current;
+    const rematch = options?.rematch === true;
+    const wasStart = phaseRef.current === 'start';
+    const previousFen = wasStart ? START_FEN : playBoard().fen();
+    const previousOrientation = orientationRef.current;
     let human: Color;
-    if (side === 'white') human = 'w';
-    else if (side === 'black') human = 'b';
-    else human = Math.random() < 0.5 ? 'w' : 'b';
-    const elo = settings.elo;
+    if (rematch) {
+      human = previous.humanColor;
+    } else {
+      const side = settings.humanColor;
+      if (side === 'white') human = 'w';
+      else if (side === 'black') human = 'b';
+      else human = Math.random() < 0.5 ? 'w' : 'b';
+    }
+    const elo = rematch ? previous.elo : settings.elo;
 
     const review = reviewRef.current;
     if (review.batchRunning) {
@@ -964,7 +1128,16 @@ export default function App() {
     setModeBoth('play');
     undoAnimatingRef.current = false;
     boardRef.current?.cancelAnimation();
-    playRef.current = newPlaySession(human, elo);
+    const tc = getTimeControl(rematch ? previous.timeControlId : settings.timeControl);
+    const session = newPlaySession(human, elo);
+    session.timeControlId = tc.id;
+    session.timeInitialMs = tc.initialSec * 1000;
+    session.timeIncrementMs = tc.incrementSec * 1000;
+    session.whiteMs = session.timeInitialMs;
+    session.blackMs = session.timeInitialMs;
+    session.clockRunning = session.timeInitialMs > 0;
+    session.lastTickMs = performance.now();
+    playRef.current = session;
     movesVersionRef.current += 1;
     playChessRef.current = new Chess();
     // Новая партия всегда стартует активной: сбрасываем все блокирующие флаги.
@@ -974,7 +1147,6 @@ export default function App() {
     orientationRef.current = human;
     boardRef.current?.clearUserMarks();
 
-    const wasStart = phaseRef.current === 'start';
     if (wasStart) {
       pendingFirstEngineMoveRef.current = human === 'b';
       // Доска может ещё не быть смонтирована (BoardArea измеряет размеры
@@ -982,7 +1154,10 @@ export default function App() {
       pendingBoardSyncRef.current = { animate: false };
       startIntro();
     } else {
-      pendingFirstEngineMoveRef.current = false;
+      const setupAnimates = previousFen !== START_FEN || previousOrientation !== human;
+      // Если идёт анимация расстановки и игрок за чёрных — Stockfish ходит
+      // первым сразу после её завершения, а не поверх анимации.
+      pendingFirstEngineMoveRef.current = human === 'b' && setupAnimates;
       pendingBoardSyncRef.current = { animate: false };
       refreshAll(true);
     }
@@ -999,6 +1174,54 @@ export default function App() {
     rerender();
   }
 
+  function finalizeStartExit() {
+    if (!exitingStartRef.current) return;
+    exitingStartRef.current = false;
+    startExitRef.current = null;
+    setStartExitNonce(null);
+    setModeBoth('play');
+    sidebarVisibleRef.current = true;
+    setSidebarVisible(true);
+    setBoardGeom({ left: 0, size: 0 });
+    goPhase('start');
+    rerender();
+  }
+
+  /** Возврат на центральный стартовый экран настройки матча. */
+  function returnToStartScreen() {
+    if (phaseRef.current === 'start' || exitingStartRef.current) return;
+    setBannerExit(null);
+    clearIntroTimers();
+    const info = introRef.current;
+    if (info) info.finished = true;
+    introRef.current = null;
+    setIntro(null);
+    undoAnimatingRef.current = false;
+    pendingFirstEngineMoveRef.current = false;
+    pendingBoardSyncRef.current = null;
+    if (boardAnimTimerRef.current !== null) {
+      window.clearTimeout(boardAnimTimerRef.current);
+      boardAnimTimerRef.current = null;
+    }
+    boardAnimatingRef.current = false;
+    deferredAnalysisRef.current = {
+      fens: new Set<string>(),
+      arrowsCurrent: false,
+      needsBadge: false,
+      needsRender: false,
+      toast: null,
+    };
+    boardRef.current?.cancelAnimation();
+    const play = playRef.current;
+    play.clockRunning = false;
+    play.thinking = false;
+    play.requestId += 1;
+    // Сначала проигрываем обратную анимацию, оставляя игровое поле на месте;
+    // на стартовый экран переключаемся только после её завершения.
+    exitingStartRef.current = true;
+    setStartExitNonce(Date.now());
+  }
+
   function onResign() {
     if (phaseRef.current !== 'game') return;
     const play = playRef.current;
@@ -1008,6 +1231,8 @@ export default function App() {
     play.over = true;
     play.thinking = false;
     play.requestId += 1;
+    play.clockRunning = false;
+    play.lastTickMs = performance.now();
     const lost = play.humanColor === 'w' ? '0-1' : '1-0';
     play.result = lost;
     play.resultKind = 'lose';
@@ -1022,6 +1247,7 @@ export default function App() {
     if (phaseRef.current !== 'game') return;
     const play = playRef.current;
     if (modeRef.current !== 'play' || !play.records.length || undoAnimatingRef.current) return;
+    if (play.timeForfeit) return;
     const board = playBoard();
     let remove: number;
     if (board.turn() === play.humanColor) {
@@ -1049,6 +1275,10 @@ export default function App() {
     play.resultTitle = '';
     play.resultSubtitle = '';
     play.resultKind = 'info';
+    if (play.timeInitialMs > 0) {
+      play.clockRunning = true;
+      play.lastTickMs = performance.now();
+    }
 
     const stages = buildUndoAnimationStages(undone);
     const targetBoard = playBoard();
@@ -1067,7 +1297,7 @@ export default function App() {
     }
     rerender();
     requestLive();
-    showToast('Ход отменён', 'info', 1800);
+    showToast('Ход отменён', 'info');
     if (!undoAnimatingRef.current) {
       ensureEngineTurn();
       rerender();
@@ -1083,6 +1313,16 @@ export default function App() {
 
   function onSideChanged(side: SideValue) {
     settingsRef.current.humanColor = side;
+    scheduleSave();
+    if (modeRef.current === 'play' && phaseRef.current === 'game') {
+      newPlayGame();
+    } else {
+      rerender();
+    }
+  }
+
+  function onTimeControlChanged(id: string) {
+    settingsRef.current.timeControl = normalizeTimeControlId(id);
     scheduleSave();
     if (modeRef.current === 'play' && phaseRef.current === 'game') {
       newPlayGame();
@@ -1237,6 +1477,7 @@ export default function App() {
   // Режим разбора
   // ======================================================================
   function setMode(mode: 'play' | 'review') {
+    if (exitingStartRef.current) return;
     if (mode !== 'play' && mode !== 'review') mode = 'play';
     if (mode === modeRef.current) {
       rerender();
@@ -1284,7 +1525,7 @@ export default function App() {
     try {
       board = new Chess(parsed.startFen);
     } catch (err) {
-      showToast(`Некорректная начальная позиция: ${(err as Error).message}`, 'error', 4200);
+      showToast(`Некорректная начальная позиция: ${(err as Error).message}`, 'error');
       return false;
     }
     const records: MoveRecord[] = [];
@@ -1306,11 +1547,11 @@ export default function App() {
         board.move({ from: move.from, to: move.to, promotion: move.promotion });
       }
     } catch (err) {
-      showToast(`Не удалось проиграть партию: ${(err as Error).message}`, 'error', 4200);
+      showToast(`Не удалось проиграть партию: ${(err as Error).message}`, 'error');
       return false;
     }
     if (!records.length) {
-      showToast('В партии нет ходов — проверьте текст PGN.', 'error', 4200);
+      showToast('В партии нет ходов — проверьте текст PGN.', 'error');
       return false;
     }
     let result = ['1-0', '0-1', '1/2-1/2'].includes(parsed.result) ? parsed.result : '*';
@@ -1343,7 +1584,6 @@ export default function App() {
     showToast(
       `Партия загружена: ${count} ${pluralRu(count, 'ход', 'хода', 'ходов')}. Идёт разбор…`,
       'success',
-      3000,
     );
     if (rawText !== undefined) lastPgnTextRef.current = rawText;
     return true;
@@ -1474,7 +1714,7 @@ export default function App() {
     refreshAll();
     beginReviewBatch();
     requestLive('nav');
-    showToast('Партия открыта в режиме разбора', 'success', 2600);
+    showToast('Партия открыта в режиме разбора', 'success');
   }
 
   // ======================================================================
@@ -1492,21 +1732,37 @@ export default function App() {
     boardRef.current?.setPieceStyle(normalize_piece_style(styleId));
   }
 
+  function previewUiTheme(themeId: string) {
+    applyUiAppearance(themeId, document.documentElement.dataset.accent || settingsRef.current.accent);
+  }
+
+  function previewAccent(accentId: string) {
+    applyUiAppearance(document.documentElement.dataset.uiTheme || settingsRef.current.uiTheme, accentId);
+  }
+
   function cancelSettings() {
     const s = settingsRef.current;
     boardRef.current?.setTheme(s.boardTheme);
     boardRef.current?.setPieceStyle(normalize_piece_style(s.pieceStyle));
+    applyUiAppearance(s.uiTheme, s.accent);
     setSettingsOpen(false);
   }
 
   function saveSettingsFromDialog(next: AppSettings) {
     const old = settingsRef.current;
-    settingsRef.current = next;
+    settingsRef.current = {
+      ...next,
+      uiTheme: normalizeUiTheme(next.uiTheme),
+      accent: normalizeAccent(next.accent),
+      timeControl: normalizeTimeControlId(next.timeControl),
+    };
+    const saved = settingsRef.current;
     setSettingsOpen(false);
-    api.saveSettings(next).catch(() => {});
-    boardRef.current?.setTheme(next.boardTheme);
-    boardRef.current?.setPieceStyle(normalize_piece_style(next.pieceStyle));
-    soundsRef.current?.set_enabled(next.sound);
+    api.saveSettings(saved).catch(() => {});
+    boardRef.current?.setTheme(saved.boardTheme);
+    boardRef.current?.setPieceStyle(normalize_piece_style(saved.pieceStyle));
+    applyUiAppearance(saved.uiTheme, saved.accent);
+    soundsRef.current?.set_enabled(saved.sound);
 
     const workersDirty =
       next.enginePath !== old.enginePath ||
@@ -1531,7 +1787,7 @@ export default function App() {
     } else {
       requestLive();
     }
-    showToast('Настройки сохранены', 'success', 2400);
+    showToast('Настройки сохранены', 'success');
   }
 
   // ======================================================================
@@ -1711,6 +1967,8 @@ export default function App() {
     if (modeRef.current === 'play') {
       const play = playRef.current;
       const diff = materialDiff(board);
+      const tc = getTimeControl(play.timeControlId);
+      const hasTimer = play.timeInitialMs > 0;
       const colors: Color[] = ['w', 'b'];
       for (const color of colors) {
         const isHuman = color === play.humanColor;
@@ -1755,6 +2013,16 @@ export default function App() {
           status,
           statusKind: kind,
           material: Math.max(0, adv),
+          clockMs: hasTimer ? (color === 'w' ? play.whiteMs : play.blackMs) : null,
+          clockActive:
+            hasTimer &&
+            !play.over &&
+            !play.engineError &&
+            board.turn() === color &&
+            phaseRef.current === 'game',
+          clockTitle: hasTimer
+            ? `${tc.label} · ${color === 'w' ? 'белые' : 'чёрные'}`
+            : '',
         };
       }
     } else {
@@ -1788,6 +2056,9 @@ export default function App() {
           status,
           statusKind: kind,
           material: Math.max(0, adv),
+          clockMs: null,
+          clockActive: false,
+          clockTitle: '',
         };
       }
     }
@@ -1800,17 +2071,22 @@ export default function App() {
     if (modeRef.current !== 'play') return null;
     const play = playRef.current;
     if (play.engineError && !play.over) {
+      const errorActions: BannerAction[] = [];
+      if (play.records.length) {
+        errorActions.push({
+          key: 'review',
+          text: 'Разобрать партию',
+          variant: 'secondary',
+        });
+      }
+      errorActions.push({ key: 'settings', text: 'Настройки', variant: 'primary' });
       return {
         title: 'Stockfish недоступен',
         subtitle:
           (playErrorRef.current || 'Не удалось подключиться к движку.') +
           ' Проверьте путь к Stockfish в настройках — партия продолжится после подключения.',
         kind: 'error',
-        primaryText: 'Настройки',
-        secondaryText: 'Разобрать партию',
-        showPrimary: true,
-        showSecondary: !!play.records.length,
-        secondaryEnabled: !!play.records.length,
+        actions: errorActions,
         iconKey: null,
       };
     }
@@ -1824,27 +2100,35 @@ export default function App() {
         title: play.resultTitle || 'Партия завершена',
         subtitle: play.resultSubtitle || '',
         kind: play.resultKind,
-        primaryText: 'Новая партия',
-        secondaryText: 'Разобрать партию',
-        showPrimary: true,
-        showSecondary: true,
-        secondaryEnabled: !!play.records.length,
+        actions: [
+          {
+            key: 'review',
+            text: 'Разобрать партию',
+            variant: 'secondary',
+            disabled: !play.records.length,
+          },
+          { key: 'rematch', text: 'Реванш', variant: 'primary' },
+          { key: 'newGame', text: 'Новая партия', variant: 'secondary' },
+        ],
         iconKey,
       };
     }
     return null;
   }
 
-  function onBannerPrimary() {
-    if (modeRef.current === 'play' && playRef.current.engineError && !playRef.current.over) {
+  function onBannerAction(key: BannerActionKey) {
+    if (bannerExit) return;
+    if (key === 'settings') {
       openSettings();
-    } else {
-      newPlayGame();
+    } else if (key === 'review') {
+      convertPlayToReview();
+    } else if (key === 'rematch') {
+      const leaving = computeBanner();
+      if (leaving) setBannerExit(leaving);
+      newPlayGame({ rematch: true });
+    } else if (key === 'newGame') {
+      returnToStartScreen();
     }
-  }
-
-  function onBannerSecondary() {
-    convertPlayToReview();
   }
 
   function handleGeometry(g: { left: number; size: number }) {
@@ -1854,6 +2138,7 @@ export default function App() {
   // ======================================================================
   // Эффекты: инициализация, события движка, клавиатура, интро-анимация
   // ======================================================================
+  tickClockRef.current = tickClock;
   handlersRef.current = {
     onAnalysisEngineReady: handleAnalysisEngineReady as (...args: never[]) => void,
     onAnalysisEngineFailed: handleAnalysisEngineFailed as (...args: never[]) => void,
@@ -1882,7 +2167,14 @@ export default function App() {
         loaded = { ...DEFAULT_SETTINGS };
       }
       if (disposed) return;
-      settingsRef.current = { ...DEFAULT_SETTINGS, ...loaded };
+      settingsRef.current = {
+        ...DEFAULT_SETTINGS,
+        ...loaded,
+        timeControl: normalizeTimeControlId(loaded.timeControl),
+        uiTheme: normalizeUiTheme(loaded.uiTheme),
+        accent: normalizeAccent(loaded.accent),
+      };
+      applyUiAppearance(settingsRef.current.uiTheme, settingsRef.current.accent);
       playRef.current = newPlaySession('w', settingsRef.current.elo);
       playChessRef.current = new Chess();
       soundsRef.current = new SoundManager(settingsRef.current.sound);
@@ -1931,10 +2223,18 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Живые шахматные часы: тик каждые 100 мс для плавного отображения десятых долей.
+  useEffect(() => {
+    if (!ready) return;
+    const id = window.setInterval(() => tickClockRef.current(), 100);
+    return () => window.clearInterval(id);
+  }, [ready]);
+
   // Клавиатура: F / Tab / F11 / навигация по партии.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!readyRef.current) return;
+      if (exitingStartRef.current) return;
       if (settingsOpenRef.current || pgnOpenRef.current) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
@@ -2101,6 +2401,87 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [intro?.nonce]);
 
+  // Обратная анимация возврата к стартовому экрану: доска и плашки игроков
+  // уезжают вниз, правая панель — вправо, стартовая карточка проявляется.
+  useLayoutEffect(() => {
+    if (startExitNonce === null) return;
+    const left = leftPanelRef.current;
+    const sidebar = sidebarRef.current;
+    const card = exitStartCardRef.current;
+    if (!left || !sidebar || !card) {
+      finalizeStartExit();
+      return;
+    }
+    const timing: KeyframeAnimationOptions = {
+      duration: EXIT_ANIM_MS,
+      easing: EXIT_EASE,
+      fill: 'both',
+    };
+    const anims: Animation[] = [
+      left.animate(
+        [
+          { transform: 'translate3d(0, 0, 0)', opacity: 1 },
+          { transform: 'translate3d(0, 48px, 0)', opacity: 0 },
+        ],
+        timing,
+      ),
+      sidebar.animate(
+        [
+          { transform: 'translate3d(0, 0, 0)', opacity: 1 },
+          { transform: 'translate3d(60px, 0, 0)', opacity: 0 },
+        ],
+        timing,
+      ),
+      card.animate(
+        [
+          { transform: 'translate3d(0, 0, 0) scale(0.94)', opacity: 0 },
+          { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 },
+        ],
+        timing,
+      ),
+    ];
+    const info: { animations: Animation[]; timer: number | null } = {
+      animations: anims,
+      timer: null,
+    };
+    startExitRef.current = info;
+    let done = 0;
+    for (const anim of anims) {
+      anim.finished
+        .then(() => {
+          done += 1;
+          if (done >= anims.length && startExitRef.current === info) {
+            if (info.timer !== null) {
+              window.clearTimeout(info.timer);
+              info.timer = null;
+            }
+            finalizeStartExit();
+          }
+        })
+        .catch(() => {});
+    }
+    // Страховка, если WAAPI-событие finished не сработает.
+    info.timer = window.setTimeout(() => {
+      info.timer = null;
+      if (startExitRef.current === info) finalizeStartExit();
+    }, EXIT_ANIM_MS + 60);
+    return () => {
+      if (startExitRef.current === info) startExitRef.current = null;
+      if (info.timer !== null) {
+        window.clearTimeout(info.timer);
+        info.timer = null;
+      }
+      for (const anim of anims) {
+        try {
+          anim.cancel();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startExitNonce]);
+
   // ======================================================================
   // Стабильные колбэки для мемоизированных доски и списка ходов
   // ======================================================================
@@ -2116,6 +2497,7 @@ export default function App() {
   const plySelectedRef = useRef(onPlySelected);
   plySelectedRef.current = onPlySelected;
   const onMovesSelectPly = useCallback((ply: number) => plySelectedRef.current(ply), []);
+  const onBannerExitFinished = useCallback(() => setBannerExit(null), []);
 
   // ======================================================================
   // Рендер
@@ -2133,7 +2515,9 @@ export default function App() {
   const linesView = computeLinesView();
   const classView = computeClassView();
   const bars = computePlayerBars();
-  const banner = phase === 'game' ? computeBanner() : null;
+  const liveBanner = phase === 'game' ? computeBanner() : null;
+  const banner = phase === 'game' ? bannerExit ?? liveBanner : null;
+  const bannerExiting = phase === 'game' && bannerExit !== null;
   const play = playRef.current;
   const review = reviewRef.current;
 
@@ -2141,8 +2525,10 @@ export default function App() {
   const playCardCommon = {
     elo: s.elo,
     side: settingsSide,
+    timeControl: normalizeTimeControlId(s.timeControl),
     onEloChange: onEloChanged,
     onSideChange: onSideChanged,
+    onTimeControlChange: onTimeControlChanged,
     onNewGame: newPlayGame,
     onUndo: onUndo,
     onResign: onResign,
@@ -2152,7 +2538,11 @@ export default function App() {
   const playCardSidebarProps = {
     ...playCardCommon,
     showActions: true,
-    undoEnabled: mode === 'play' && !!play.records.length && !undoAnimatingRef.current,
+    undoEnabled:
+      mode === 'play' &&
+      !!play.records.length &&
+      !undoAnimatingRef.current &&
+      !play.timeForfeit,
     secondaryMode: play.over ? ('review' as const) : ('resign' as const),
     secondaryEnabled: play.over ? !!play.records.length : !play.engineError,
   };
@@ -2200,29 +2590,33 @@ export default function App() {
           engineColor={pill.color}
           engineTip={pill.tip}
           sidebarVisible={sidebarVisible}
-          showSidebarButton={phase !== 'start'}
+          showSidebarButton={phase !== 'start' && startExitNonce === null}
           onFlip={flipBoard}
           onToggleSidebar={toggleSidebar}
           onOpenSettings={openSettings}
         />
 
         {phase !== 'start' && (
-          <div className="app-body">
+          <div className={`app-body${startExitNonce !== null ? ' start-exit' : ''}`}>
             <div className="left-col" ref={leftPanelRef}>
               <div className="player-slot">
-                <PlayerBar
-                  color={bars.top.color}
-                  name={bars.top.name}
-                  subtitle={bars.top.subtitle}
-                  status={bars.top.status}
-                  statusKind={bars.top.statusKind}
-                  material={bars.top.material}
-                  style={{
-                    left: boardGeom.left,
-                    width: boardGeom.size,
-                    visibility: boardGeom.size ? 'visible' : 'hidden',
-                  }}
-                />
+                {boardGeom.size > 0 && (
+                  <PlayerBar
+                    color={bars.top.color}
+                    name={bars.top.name}
+                    subtitle={bars.top.subtitle}
+                    status={bars.top.status}
+                    statusKind={bars.top.statusKind}
+                    material={bars.top.material}
+                    clockMs={bars.top.clockMs}
+                    clockActive={bars.top.clockActive}
+                    clockTitle={bars.top.clockTitle}
+                    style={{
+                      left: boardGeom.left,
+                      width: boardGeom.size,
+                    }}
+                  />
+                )}
               </div>
 
               <BoardArea
@@ -2232,27 +2626,32 @@ export default function App() {
                 evalVisible={evalVisible}
                 evalResult={evalResult}
                 banner={banner}
-                onBannerPrimary={onBannerPrimary}
-                onBannerSecondary={onBannerSecondary}
+                bannerExiting={bannerExiting}
+                onBannerAction={onBannerAction}
+                onBannerExitFinished={onBannerExitFinished}
                 onMoveRequested={onBoardMoveRequested}
                 onAnimationFinished={onBoardAnimationFinished}
                 onGeometry={handleGeometry}
               />
 
               <div className="player-slot">
-                <PlayerBar
-                  color={bars.bottom.color}
-                  name={bars.bottom.name}
-                  subtitle={bars.bottom.subtitle}
-                  status={bars.bottom.status}
-                  statusKind={bars.bottom.statusKind}
-                  material={bars.bottom.material}
-                  style={{
-                    left: boardGeom.left,
-                    width: boardGeom.size,
-                    visibility: boardGeom.size ? 'visible' : 'hidden',
-                  }}
-                />
+                {boardGeom.size > 0 && (
+                  <PlayerBar
+                    color={bars.bottom.color}
+                    name={bars.bottom.name}
+                    subtitle={bars.bottom.subtitle}
+                    status={bars.bottom.status}
+                    statusKind={bars.bottom.statusKind}
+                    material={bars.bottom.material}
+                    clockMs={bars.bottom.clockMs}
+                    clockActive={bars.bottom.clockActive}
+                    clockTitle={bars.bottom.clockTitle}
+                    style={{
+                      left: boardGeom.left,
+                      width: boardGeom.size,
+                    }}
+                  />
+                )}
               </div>
 
               {mode === 'review' && (
@@ -2357,6 +2756,17 @@ export default function App() {
         </div>
       )}
 
+      {startExitNonce !== null && (
+        <>
+          <div className="exit-blocker" aria-hidden="true" />
+          <div className="start-overlay start-overlay-exit" aria-hidden="true">
+            <div className="start-card-wrap" ref={exitStartCardRef}>
+              <PlayControlCard {...playCardStartProps} />
+            </div>
+          </div>
+        </>
+      )}
+
       {intro && (
         <div
           className="intro-card"
@@ -2377,6 +2787,8 @@ export default function App() {
           settings={{ ...settingsRef.current }}
           onPreviewTheme={previewTheme}
           onPreviewPiece={previewPiece}
+          onPreviewUiTheme={previewUiTheme}
+          onPreviewAccent={previewAccent}
           onCancel={cancelSettings}
           onSave={saveSettingsFromDialog}
         />
@@ -2394,12 +2806,7 @@ export default function App() {
         />
       )}
 
-      <Toast
-        toast={toast}
-        onDone={(id) => {
-          setToast((prev) => (prev && prev.id === id ? null : prev));
-        }}
-      />
+      <Toast toast={toast} onDone={dismissToast} />
     </div>
   );
 }

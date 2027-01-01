@@ -1,4 +1,11 @@
 import { eloLevelName } from '../lib/analysis';
+import {
+  TIME_CONTROL_CATEGORIES,
+  getTimeControl,
+  timeControlTitle,
+  timeControlsByCategory,
+  type TimeControlCategory,
+} from '../lib/timeControl';
 import { GSlider } from './ui';
 
 export type SideValue = 'white' | 'black' | 'random';
@@ -7,12 +14,14 @@ interface Props {
   elo: number;
   eloMax?: number;
   side: SideValue;
+  timeControl: string;
   showActions: boolean;
   undoEnabled: boolean;
   secondaryMode: 'resign' | 'review';
   secondaryEnabled: boolean;
   onEloChange: (value: number) => void;
   onSideChange: (side: SideValue) => void;
+  onTimeControlChange: (id: string) => void;
   onNewGame: () => void;
   onUndo: () => void;
   onResign: () => void;
@@ -29,12 +38,14 @@ export function PlayControlCard({
   elo,
   eloMax = 3190,
   side,
+  timeControl,
   showActions,
   undoEnabled,
   secondaryMode,
   secondaryEnabled,
   onEloChange,
   onSideChange,
+  onTimeControlChange,
   onNewGame,
   onUndo,
   onResign,
@@ -43,6 +54,14 @@ export function PlayControlCard({
   const handleSlider = (raw: number) => {
     const snapped = Math.max(100, Math.min(eloMax, Math.round(raw / 10) * 10));
     onEloChange(snapped);
+  };
+  const activePreset = getTimeControl(timeControl);
+  const activeCategory = activePreset.category;
+  const categoryPresets = timeControlsByCategory(activeCategory);
+  const selectCategory = (category: TimeControlCategory) => {
+    if (category === activeCategory) return;
+    const preset = timeControlsByCategory(category)[0];
+    if (preset) onTimeControlChange(preset.id);
   };
   return (
     <div className={`card play-card${showActions ? '' : ' no-actions'}`}>
@@ -65,6 +84,45 @@ export function PlayControlCard({
             </button>
           ))}
         </div>
+      </div>
+
+      <div className="tc-block">
+        <div className="tc-head">
+          <div className="section-label">Контроль времени</div>
+          <div className="tc-current" title={timeControlTitle(activePreset)}>
+            {activeCategory === 'none' ? '∞ Без таймера' : activePreset.label}
+          </div>
+        </div>
+        <div className="tc-cats">
+          {TIME_CONTROL_CATEGORIES.map((cat) => (
+            <button
+              key={cat.id}
+              type="button"
+              className={`tc-cat-btn${activeCategory === cat.id ? ' active' : ''}`}
+              title={cat.id === 'none' ? 'Без таймера — время не ограничено' : `Контроль времени: ${cat.title}`}
+              onClick={() => selectCategory(cat.id)}
+            >
+              {cat.id === 'none' ? `${cat.title} ∞` : cat.title}
+            </button>
+          ))}
+        </div>
+        {activeCategory === 'none' ? (
+          <div className="tc-none-note">Часы выключены — игра без ограничения времени.</div>
+        ) : (
+          <div className="tc-presets">
+            {categoryPresets.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                className={`tc-preset-btn${preset.id === activePreset.id ? ' active' : ''}`}
+                title={timeControlTitle(preset)}
+                onClick={() => onTimeControlChange(preset.id)}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="elo-row">

@@ -779,6 +779,8 @@ struct PlayTask {
     fen: String,
     elo: i32,
     time_limit: f64,
+    /// Верхняя граница паузы «раздумья» для пули/блица (None — обычная 0.6–1.5 с).
+    max_delay: Option<f64>,
 }
 
 #[derive(Default)]
@@ -793,7 +795,14 @@ pub struct PlayHandle {
 }
 
 impl PlayHandle {
-    pub fn request_play(&self, request_id: u64, fen: String, elo: i32, time_limit: f64) {
+    pub fn request_play(
+        &self,
+        request_id: u64,
+        fen: String,
+        elo: i32,
+        time_limit: f64,
+        max_delay: Option<f64>,
+    ) {
         let (lock, cv) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         state.pending = Some(PlayTask {
@@ -801,6 +810,7 @@ impl PlayHandle {
             fen,
             elo,
             time_limit,
+            max_delay,
         });
         cv.notify_all();
     }
@@ -963,7 +973,12 @@ fn play_worker_main(
         let _ = app.emit("play-thinking", task.request_id);
         // Пауза имитирует раздумья человека; считаем её от начала хода,
         // чтобы вместе с расчётом движка ход занимал 0.6–1.5 с.
-        let delay = rand::thread_rng().gen_range(BOT_DELAY_MIN..BOT_DELAY_MAX);
+        // В пуле и блице пауза пропорционально сокращается вместе с остатком времени.
+        let mut delay = rand::thread_rng().gen_range(BOT_DELAY_MIN..BOT_DELAY_MAX);
+        if let Some(cap) = task.max_delay {
+            let scale = (cap / BOT_DELAY_MAX).clamp(0.04, 1.0);
+            delay *= scale;
+        }
         let deadline = Instant::now() + Duration::from_secs_f64(delay);
 
         let elo = task.elo.clamp(FALLBACK_ELO_MIN, FALLBACK_ELO_MAX);
@@ -1114,10 +1129,17 @@ impl EngineState {
         }
     }
 
-    pub fn request_play(&self, request_id: u64, fen: String, elo: i32, time_limit: f64) {
+    pub fn request_play(
+        &self,
+        request_id: u64,
+        fen: String,
+        elo: i32,
+        time_limit: f64,
+        max_delay: Option<f64>,
+    ) {
         let slot = self.play.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = slot.as_ref() {
-            handle.request_play(request_id, fen, elo, time_limit);
+            handle.request_play(request_id, fen, elo, time_limit, max_delay);
         }
     }
 

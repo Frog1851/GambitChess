@@ -76,6 +76,14 @@ export function newPlaySession(humanColor: Color, elo: number): PlaySession {
     resultKind: 'info',
     engineError: false,
     requestId: 0,
+    timeControlId: 'none',
+    timeInitialMs: 0,
+    timeIncrementMs: 0,
+    whiteMs: 0,
+    blackMs: 0,
+    clockRunning: false,
+    lastTickMs: 0,
+    timeForfeit: null,
   };
 }
 

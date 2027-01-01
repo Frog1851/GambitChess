@@ -72,9 +72,56 @@ const FILES = 'abcdefgh';
 const USER_ARROW_RGB = [255, 165, 0] as const;
 const USER_HIGHLIGHT = [255, 86, 56, 118] as const;
 const ANIMATION_MS = 180;
+const CASTLE_KING_MS = 170;
+const CASTLE_ROOK_MS = 220;
 const UNDO_ANIMATION_MS = 200;
 const SETUP_SLIDE_MS = 280;
 const SETUP_FADE_MS = 220;
+
+// Тактильная физика перетаскивания фигур.
+const DRAG_LIFT_SCALE = 1.1;
+const DRAG_MAX_TILT = 14;
+const DRAG_DROP_MS = 170;
+const DRAG_RETURN_MS = 180;
+const DRAG_CLICK_SETTLE_MS = 130;
+const DRAG_GHOST_OPACITY = 0.35;
+
+interface DragVisual {
+  node: HTMLCanvasElement;
+  symbol: string;
+  source: string;
+  size: number;
+  // Текущее положение центра фигуры в координатах доски.
+  x: number;
+  y: number;
+  scale: number;
+  tilt: number;
+  tiltVel: number;
+  lift: number;
+  // Физика инерционного покачивания.
+  velX: number;
+  lastX: number;
+  lastT: number;
+  lastFrame: number;
+  // Фаза: в руке / опускание на целевую клетку / возврат на исходную.
+  phase: 'hand' | 'drop' | 'return';
+  hideSquare: string;
+  ghost: boolean;
+  // Параметры анимации опускания/возврата.
+  fromX: number;
+  fromY: number;
+  fromScale: number;
+  fromTilt: number;
+  fromLift: number;
+  toX: number;
+  toY: number;
+  animStart: number;
+  animDuration: number;
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
 
 const PROMO_PIECES: { piece: string; name: string }[] = [
   { piece: 'q', name: 'Ферзь' },
@@ -130,6 +177,9 @@ interface AnimState {
   fadeProgress: number;
   raf: number;
   lockInput: boolean;
+  // Индивидуальные длительности и признак рокировки для частей анимации.
+  partDurations: number[];
+  partCastle: boolean[];
 }
 
 interface BState {
@@ -176,6 +226,8 @@ function emptyAnim(): AnimState {
     fadeProgress: 1,
     raf: 0,
     lockInput: false,
+    partDurations: [],
+    partCastle: [],
   };
 }
 
@@ -191,6 +243,74 @@ function unitSquareCenter(sq: string, orientation: Color): Pt {
 function squareDistance(a: string, b: string): number {
   return Math.abs(sqFile(a) - sqFile(b)) + Math.abs(sqRank(a) - sqRank(b));
 }
+
+function isCastlingMove(move: { from: string; to: string; flags?: string; piece?: string }): boolean {
+  if (move.flags && /[kq]/.test(move.flags)) return true;
+  if (move.piece && move.piece.toLowerCase() !== 'k') return false;
+  return sqRank(move.from) === sqRank(move.to) && Math.abs(sqFile(move.to) - sqFile(move.from)) === 2;
+}
+
+function castlingRookSquare(move: { from: string; to: string }): string | null {
+  const rank = sqRank(move.from);
+  if (sqRank(move.to) !== rank) return null;
+  const fromFile = sqFile(move.from);
+  const toFile = sqFile(move.to);
+  if (fromFile === 4 && toFile === 6) return `h${rank + 1}`;
+  if (fromFile === 4 && toFile === 2) return `a${rank + 1}`;
+  return null;
+}
+
+function isCastlingParts(parts: AnimPart[]): boolean {
+  if (parts.length !== 2) return false;
+  const king = parts.find((p) => p.symbol.toLowerCase() === 'k');
+  const rook = parts.find((p) => p.symbol.toLowerCase() === 'r');
+  if (!king || !rook) return false;
+  return (
+    sqRank(king.from) === sqRank(king.to) &&
+    sqRank(rook.from) === sqRank(rook.to) &&
+    sqRank(king.from) === sqRank(rook.from) &&
+    Math.abs(sqFile(king.to) - sqFile(king.from)) === 2 &&
+    Math.abs(sqFile(rook.to) - sqFile(rook.from)) === 2
+  );
+}
+
+function cubicBezierEase(x1: number, y1: number, x2: number, y2: number): (x: number) => number {
+  const cx = 3 * x1;
+  const bx = 3 * (x2 - x1) - cx;
+  const ax = 1 - cx - bx;
+  const cy = 3 * y1;
+  const by = 3 * (y2 - y1) - cy;
+  const ay = 1 - cy - by;
+  const sampleX = (t: number) => ((ax * t + bx) * t + cx) * t;
+  const sampleY = (t: number) => ((ay * t + by) * t + cy) * t;
+  const sampleDX = (t: number) => (3 * ax * t + 2 * bx) * t + cx;
+  return (x: number) => {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    let t = x;
+    for (let i = 0; i < 8; i++) {
+      const dx = sampleX(t) - x;
+      if (Math.abs(dx) < 1e-5) return sampleY(t);
+      const d = sampleDX(t);
+      if (Math.abs(d) < 1e-6) break;
+      t -= dx / d;
+    }
+    let lo = 0;
+    let hi = 1;
+    t = x;
+    for (let i = 0; i < 16; i++) {
+      const dx = sampleX(t) - x;
+      if (Math.abs(dx) < 1e-5) break;
+      if (dx < 0) lo = t;
+      else hi = t;
+      t = (lo + hi) / 2;
+    }
+    return sampleY(t);
+  };
+}
+
+// Тот же профиль, что cubic-bezier(0.22, 1, 0.36, 1) для скольжения ладьи.
+const easeCastle = cubicBezierEase(0.22, 1, 0.36, 1);
 
 function isWhitePiece(piece: string): boolean {
   return piece === piece.toUpperCase();
@@ -530,6 +650,7 @@ function createController(
   canvas: HTMLCanvasElement,
   wrap: HTMLDivElement,
   animLayer: HTMLDivElement,
+  dragLayer: HTMLDivElement,
   callbacksRef: RefObject<{
     onMoveRequested: (move: { from: string; to: string; promotion?: string }) => void;
     onAnimationFinished: () => void;
@@ -609,10 +730,13 @@ function createController(
     const side = S.size;
     const s = side / 8;
     const size = Math.max(8, Math.round(s * 1.04));
-    const t = Math.max(0, Math.min(1, S.anim.progress));
     const parts = S.anim.parts;
+    const elapsed = performance.now() - S.anim.startTime;
     for (let i = 0; i < parts.length && i < animNodes.length; i++) {
       const part = parts[i];
+      const partDuration = S.anim.partDurations[i] ?? S.anim.duration;
+      const raw = partDuration <= 0 ? 1 : Math.max(0, Math.min(1, elapsed / partDuration));
+      const t = S.anim.partCastle[i] ? easeCastle(raw) : easeOutCubic(raw);
       const start = squareCenter(S, part.from);
       const end = squareCenter(S, part.to);
       const cx = start.x + (end.x - start.x) * t;
@@ -696,6 +820,8 @@ function createController(
       const next = anim.queue.shift()!;
       anim.parts = next.parts;
       anim.hidden = new Set(next.hidden);
+      anim.partDurations = [];
+      anim.partCastle = [];
       launchAnim();
       return;
     }
@@ -715,6 +841,8 @@ function createController(
     hidden?: Set<string>,
     queue?: AnimStage[],
     durationMs = ANIMATION_MS,
+    partDurations?: number[],
+    partCastle?: boolean[],
   ) => {
     stopAnimRaf();
     S.anim = {
@@ -730,6 +858,8 @@ function createController(
       fadeProgress: 1,
       raf: 0,
       lockInput: false,
+      partDurations: partDurations ? [...partDurations] : [],
+      partCastle: partCastle ? [...partCastle] : [],
     };
     launchAnim();
   };
@@ -754,6 +884,8 @@ function createController(
       fadeProgress: 0,
       raf: 0,
       lockInput: true,
+      partDurations: [],
+      partCastle: [],
     };
     launchAnim();
   };
@@ -775,12 +907,187 @@ function createController(
 
   const inputLocked = () => S.anim.lockInput;
 
+  // ---- Тактильное перетаскивание (DOM-слой поверх canvas) ----------------
+  // Фигура в руке рендерится отдельным canvas-узлом и двигается только через
+  // GPU-transform (translate3d/rotate/scale), без перерисовки доски и React.
+  let drag: DragVisual | null = null;
+  let dragRaf = 0;
+  let pendingDrop: { from: string; to: string } | null = null;
+
+  const applyDragTransform = () => {
+    const d = drag;
+    if (!d) return;
+    const x = Math.round(d.x - d.size / 2);
+    const y = Math.round(d.y - d.size / 2);
+    d.node.style.transform =
+      `translate3d(${x}px, ${y}px, 0) ` +
+      `rotate(${d.tilt.toFixed(2)}deg) scale(${d.scale.toFixed(3)})`;
+    const lift = clampNumber(d.lift, 0, 1);
+    d.node.style.filter =
+      lift < 0.01
+        ? 'none'
+        : `drop-shadow(0 ${(12 * lift).toFixed(2)}px ${(16 * lift).toFixed(2)}px rgba(0, 0, 0, ${(0.45 * lift).toFixed(3)}))`;
+  };
+
+  const finishDragVisual = () => {
+    if (dragRaf) {
+      cancelAnimationFrame(dragRaf);
+      dragRaf = 0;
+    }
+    if (drag) {
+      drag.node.remove();
+      drag = null;
+    }
+  };
+
+  const dragTick = (now: number) => {
+    dragRaf = 0;
+    const d = drag;
+    if (!d || destroyed) return;
+    const dt = Math.min(0.034, Math.max(0.001, (now - d.lastFrame) / 1000));
+    d.lastFrame = now;
+
+    if (d.phase === 'hand') {
+      // Горизонтальная скорость затухает, если курсор остановился.
+      d.velX *= Math.exp(-dt / 0.085);
+      if (Math.abs(d.velX) < 0.0005) d.velX = 0;
+      const targetTilt = clampNumber(d.velX * 10, -DRAG_MAX_TILT, DRAG_MAX_TILT);
+      // Пружина с демпфированием: наклон следит за скоростью и мягко
+      // возвращается к 0 с лёгким инерционным покачиванием.
+      const accel = (targetTilt - d.tilt) * 240 - d.tiltVel * 16;
+      d.tiltVel += accel * dt;
+      d.tilt += d.tiltVel * dt;
+      if (d.tilt > DRAG_MAX_TILT) {
+        d.tilt = DRAG_MAX_TILT;
+        if (d.tiltVel > 0) d.tiltVel = 0;
+      } else if (d.tilt < -DRAG_MAX_TILT) {
+        d.tilt = -DRAG_MAX_TILT;
+        if (d.tiltVel < 0) d.tiltVel = 0;
+      }
+      // Плавный подъём: scale 1 -> 1.1 и объёмная тень.
+      const liftK = 1 - Math.exp(-dt / 0.045);
+      d.scale += (DRAG_LIFT_SCALE - d.scale) * liftK;
+      d.lift += (1 - d.lift) * liftK;
+      applyDragTransform();
+      dragRaf = requestAnimationFrame(dragTick);
+      return;
+    }
+
+    // Опускание на целевую клетку или возврат на исходную.
+    const t = d.animDuration <= 0 ? 1 : Math.min(1, (now - d.animStart) / d.animDuration);
+    const e = easeOutCubic(t);
+    d.x = d.fromX + (d.toX - d.fromX) * e;
+    d.y = d.fromY + (d.toY - d.fromY) * e;
+    d.scale = d.fromScale + (1 - d.fromScale) * e;
+    d.tilt = d.fromTilt * (1 - e);
+    d.lift = d.fromLift * (1 - e);
+    applyDragTransform();
+    if (t < 1) {
+      dragRaf = requestAnimationFrame(dragTick);
+      return;
+    }
+    const wasDrop = d.phase === 'drop';
+    finishDragVisual();
+    pendingDrop = null;
+    draw();
+    // При рокировке ладья ещё скользит (DOM или canvas) — финальный колбэк вызовет анимация.
+    if (wasDrop && S.anim.parts.length === 0) callbacksRef.current?.onAnimationFinished();
+  };
+
+  const ensureDragRaf = () => {
+    if (dragRaf || destroyed) return;
+    dragRaf = requestAnimationFrame(dragTick);
+  };
+
+  const startDragVisual = (sq: string) => {
+    finishDragVisual();
+    const piece = fenPieces(S.fen)[sq];
+    if (!piece || S.size <= 2) return;
+    // Размеры совпадают с preloadPieces, чтобы спрайт был готов сразу.
+    const cellSize = Math.max(8, Math.round(S.size / 8));
+    const size = Math.max(8, Math.round(cellSize * 0.94));
+    const renderSize = Math.max(8, Math.round(cellSize * 1.04));
+    const dpr = window.devicePixelRatio || 1;
+    const pieceCanvas = getPieceCanvas(piece, renderSize, dpr, S.pieceStyle);
+    if (!pieceCanvas) return;
+    const node = document.createElement('canvas');
+    node.className = 'board-drag-piece';
+    node.width = pieceCanvas.width;
+    node.height = pieceCanvas.height;
+    node.style.width = `${size}px`;
+    node.style.height = `${size}px`;
+    node.style.zIndex = '1000';
+    const nctx = node.getContext('2d');
+    if (!nctx) return;
+    nctx.imageSmoothingEnabled = true;
+    nctx.imageSmoothingQuality = 'high';
+    nctx.drawImage(pieceCanvas, 0, 0);
+    dragLayer.appendChild(node);
+    const center = squareCenter(S, sq);
+    const now = performance.now();
+    drag = {
+      node,
+      symbol: piece,
+      source: sq,
+      size,
+      x: center.x,
+      y: center.y,
+      scale: 1,
+      tilt: 0,
+      tiltVel: 0,
+      lift: 0,
+      velX: 0,
+      lastX: S.dragPos.x,
+      lastT: now,
+      lastFrame: now,
+      phase: 'hand',
+      hideSquare: sq,
+      ghost: true,
+      fromX: center.x,
+      fromY: center.y,
+      fromScale: 1,
+      fromTilt: 0,
+      fromLift: 0,
+      toX: center.x,
+      toY: center.y,
+      animStart: now,
+      animDuration: 0,
+    };
+    applyDragTransform();
+    ensureDragRaf();
+  };
+
+  const beginDragSettle = (square: string, isDrop: boolean, duration: number) => {
+    const d = drag;
+    if (!d) return;
+    const target = squareCenter(S, square);
+    d.phase = isDrop ? 'drop' : 'return';
+    d.ghost = false;
+    d.hideSquare = square;
+    d.fromX = d.x;
+    d.fromY = d.y;
+    d.fromScale = d.scale;
+    d.fromTilt = d.tilt;
+    d.fromLift = d.lift;
+    d.toX = target.x;
+    d.toY = target.y;
+    d.animStart = performance.now();
+    d.animDuration = duration;
+    applyDragTransform();
+    ensureDragRaf();
+    requestDraw();
+  };
+
   // ---- Выделение ---------------------------------------------------------
   const clearSelection = () => {
     S.selected = null;
     S.targets = new Map();
     S.pressed = null;
     S.dragActive = false;
+    if (drag && drag.phase === 'hand') {
+      // Выделение сброшено извне, пока фигура в руке — мягко возвращаем её.
+      beginDragSettle(drag.source, false, DRAG_RETURN_MS);
+    }
   };
 
   const selectSquare = (sq: string) => {
@@ -820,7 +1127,7 @@ function createController(
       if (S.selected !== null && sq !== null && S.targets.has(sq)) cursor = 'pointer';
       else if (ownPieceAt(sq) || (sq !== null && sq === S.selected)) cursor = 'grab';
     }
-    if (S.dragActive) cursor = 'grabbing';
+    if (S.dragActive || (drag && drag.phase === 'hand')) cursor = 'grabbing';
     canvas.style.cursor = cursor;
   };
 
@@ -922,6 +1229,18 @@ function createController(
       executeMoves(S.targets.get(sq)!);
       return;
     }
+    // Клик по своей ладье при выбранном короле — рокировка, если она доступна.
+    if (S.selected !== null && ownPieceAt(sq)) {
+      for (const moves of S.targets.values()) {
+        const castleMove = moves.find(
+          (move) => isCastlingMove(move) && castlingRookSquare(move) === sq,
+        );
+        if (castleMove) {
+          executeMoves([castleMove]);
+          return;
+        }
+      }
+    }
     if (ownPieceAt(sq)) {
       selectSquare(sq);
       S.pressed = sq;
@@ -935,6 +1254,7 @@ function createController(
       } catch {
         /* ignore */
       }
+      startDragVisual(sq);
       updateCursor(sq);
       draw();
       return;
@@ -951,6 +1271,7 @@ function createController(
       } catch {
         /* ignore */
       }
+      startDragVisual(sq);
       return;
     }
     clearSelection();
@@ -981,8 +1302,27 @@ function createController(
           canvas.style.cursor = 'grabbing';
         }
       }
-      if (S.dragActive) {
-        S.dragPos = pos;
+      S.dragPos = pos;
+      // Спрайт мог догрузиться уже после захвата — пробуем создать DOM-узел ещё раз.
+      if (!drag && S.pressed !== null) startDragVisual(S.pressed);
+      if (drag && drag.phase === 'hand') {
+        // Скорость по горизонтали для инерционного наклона фигуры.
+        const now = performance.now();
+        const dt = now - drag.lastT;
+        const dx = pos.x - drag.lastX;
+        if (dt > 0) {
+          const instVel = clampNumber(dx / Math.max(dt, 4), -20, 20);
+          drag.velX = drag.velX * 0.6 + instVel * 0.4;
+          drag.lastX = pos.x;
+          drag.lastT = now;
+        }
+        // Позиция обновляется напрямую в DOM — канвас не перерисовывается.
+        drag.x = pos.x + S.dragOffset.x;
+        drag.y = pos.y + S.dragOffset.y;
+        applyDragTransform();
+        ensureDragRaf();
+      } else if (S.dragActive) {
+        // Запасной вариант, если DOM-узел фигуры ещё не успел создаться.
         requestDraw();
       }
       return;
@@ -1026,24 +1366,59 @@ function createController(
     const wasDrag = S.dragActive;
     S.pressed = null;
     S.dragActive = false;
+    const pos = localPos(e);
     if (wasDrag) {
-      const pos = localPos(e);
       const target = squareAt(S, pos.x, pos.y);
       if (target !== null && target !== pressed && S.targets.has(target)) {
-        executeMoves(S.targets.get(target)!);
+        const moves = S.targets.get(target)!;
+        if (moves.length === 1) {
+          // Легальный ход: фигура плавно опускается на целевую клетку.
+          if (drag) {
+            pendingDrop = { from: pressed, to: target };
+            beginDragSettle(target, true, DRAG_DROP_MS);
+          }
+          updateCursor(target);
+          executeMoves(moves);
+          return;
+        }
+        // Превращение пешки: фигура мягко возвращается, открывается окно выбора.
+        if (drag) beginDragSettle(pressed, false, DRAG_RETURN_MS);
+        updateCursor(null);
+        executeMoves(moves);
         return;
       }
+      // Нелегальный ход или отмена: фигура плавно возвращается на исходную клетку.
+      if (drag) beginDragSettle(pressed, false, DRAG_RETURN_MS);
       if (target !== pressed) clearSelection();
       draw();
+    } else {
+      // Клик без перетаскивания: фигура плавно опускается на исходную клетку.
+      if (drag) beginDragSettle(pressed, false, DRAG_CLICK_SETTLE_MS);
+      requestDraw();
     }
-    const pos = localPos(e);
     updateCursor(squareAt(S, pos.x, pos.y));
-    if (!wasDrag) requestDraw();
+  };
+
+  const onPointerCancel = () => {
+    if (S.rmbStart !== null) {
+      S.rmbStart = null;
+      S.rmbDragActive = false;
+      S.rmbHover = null;
+      requestDraw();
+    }
+    if (S.pressed !== null) {
+      const pressed = S.pressed;
+      S.pressed = null;
+      S.dragActive = false;
+      if (drag) beginDragSettle(pressed, false, DRAG_RETURN_MS);
+      else draw();
+      updateCursor(null);
+    }
   };
 
   const onPointerLeave = () => {
     S.hover = null;
-    if (!S.dragActive) canvas.style.cursor = 'default';
+    if (!S.dragActive && !(drag && drag.phase === 'hand')) canvas.style.cursor = 'default';
   };
 
   const onContextMenu = (e: Event) => e.preventDefault();
@@ -1531,15 +1906,23 @@ function createController(
 
     // 6. Фигуры.
     const piecesMap = fenPieces(S.fen);
-    const dragSquare = S.dragActive ? S.pressed : null;
+    const dragSquare = drag ? drag.hideSquare : S.dragActive ? S.pressed : null;
+    const dragSource = drag ? drag.source : null;
     const animTargets = new Set<string>([
       ...S.anim.parts.map((p) => p.to),
       ...S.anim.setupSlides.map((p) => p.to),
     ]);
     const hiddenSquares = new Set<string>([...animTargets, ...S.anim.hidden]);
     for (const sq of Object.keys(piecesMap).sort()) {
-      if (sq === dragSquare || hiddenSquares.has(sq)) continue;
+      // Скрываем и исходную, и целевую клетку перетаскиваемой фигуры:
+      // так не будет дубля под фигурой до и после обновления FEN.
+      if (sq === dragSquare || sq === dragSource || hiddenSquares.has(sq)) continue;
       drawPiece(ctx, piecesMap[sq], squareCenter(S, sq), s, dpr, 1, false);
+    }
+
+    // 6.2. Полупрозрачный след фигуры на исходной клетке, пока она в руке.
+    if (drag && drag.ghost && drag.symbol) {
+      drawPiece(ctx, drag.symbol, squareCenter(S, drag.source), s, dpr, DRAG_GHOST_OPACITY, false);
     }
 
     // 6.4. Проявление фигур при расстановке (fade-in).
@@ -1612,8 +1995,8 @@ function createController(
     // 8.6. Круглый бейдж оценки хода.
     drawBadge(ctx, s);
 
-    // 9. Перетаскиваемая фигура.
-    if (S.dragActive && dragSquare !== null) {
+    // 9. Перетаскиваемая фигура (запасной canvas-вариант, если DOM-узел ещё не готов).
+    if (!drag && S.dragActive && dragSquare !== null) {
       const piece = piecesMap[dragSquare];
       if (piece) {
         const center = { x: S.dragPos.x + S.dragOffset.x, y: S.dragPos.y + S.dragOffset.y };
@@ -1665,6 +2048,19 @@ function createController(
     } else if (positionChanged && animate && !overlayTitle) {
       animParts = detectMoveParts(oldFen, fen, lastMove);
     }
+    // Если позиция изменилась из-за только что отпущенной перетаскиваемой
+    // фигуры, её опускание уже выполняет DOM-слой. Остальные части хода
+    // (например, ладья при рокировке) при этом нужно анимировать отдельно.
+    let absorbDrop = false;
+    let dropped: { from: string; to: string } | null = null;
+    if (positionChanged && pendingDrop) {
+      const pending = pendingDrop;
+      dropped = pending;
+      absorbDrop =
+        animParts.some((p) => p.from === pending.from && p.to === pending.to) ||
+        (!!lastMove && lastMove[0] === pending.from && lastMove[1] === pending.to);
+      pendingDrop = null;
+    }
     try {
       S.board = new Chess(fen);
     } catch {
@@ -1684,10 +2080,58 @@ function createController(
       S.rmbHover = null;
     }
     if (setupSlides.length || setupFades.length) {
+      if (drag && drag.phase !== 'hand') finishDragVisual();
       startSetupAnimation(setupSlides, setupFades);
     } else if (positionChanged) {
-      if (animParts.length) startAnimation(animParts);
-      else stopAnimation();
+      if (absorbDrop) {
+        if (drag) drag.ghost = false;
+        const drop = dropped;
+        const kept = drop
+          ? animParts.filter((p) => p.from !== drop.from || p.to !== drop.to)
+          : animParts;
+        if (kept.length) {
+          const castle = isCastlingParts(animParts);
+          const durations = kept.map((p) =>
+            castle
+              ? p.symbol.toLowerCase() === 'r'
+                ? CASTLE_ROOK_MS
+                : CASTLE_KING_MS
+              : ANIMATION_MS,
+          );
+          startAnimation(
+            kept,
+            undefined,
+            undefined,
+            Math.max(...durations),
+            durations,
+            kept.map(() => castle),
+          );
+        } else {
+          stopAnimation();
+        }
+      } else {
+        if (drag && drag.phase !== 'hand') finishDragVisual();
+        if (animParts.length) {
+          const castle = isCastlingParts(animParts);
+          const durations = animParts.map((p) =>
+            castle
+              ? p.symbol.toLowerCase() === 'k'
+                ? CASTLE_KING_MS
+                : CASTLE_ROOK_MS
+              : ANIMATION_MS,
+          );
+          startAnimation(
+            animParts,
+            undefined,
+            undefined,
+            Math.max(...durations),
+            durations,
+            animParts.map(() => castle),
+          );
+        } else {
+          stopAnimation();
+        }
+      }
     } else if (orientationChanged || overlayTitle || setupAnimation) {
       stopAnimation();
     }
@@ -1704,6 +2148,8 @@ function createController(
     orientation,
     durationMs = UNDO_ANIMATION_MS,
   ) => {
+    finishDragVisual();
+    pendingDrop = null;
     try {
       S.board = new Chess(fen);
     } catch {
@@ -1795,6 +2241,7 @@ function createController(
   canvas.addEventListener('pointerdown', onPointerDown);
   canvas.addEventListener('pointermove', onPointerMove);
   canvas.addEventListener('pointerup', onPointerUp);
+  canvas.addEventListener('pointercancel', onPointerCancel);
   canvas.addEventListener('pointerleave', onPointerLeave);
   canvas.addEventListener('contextmenu', onContextMenu);
   resizeObserver.observe(wrap);
@@ -1816,6 +2263,8 @@ function createController(
       destroyed = true;
       stopAnimRaf();
       clearAnimOverlay();
+      finishDragVisual();
+      pendingDrop = null;
       if (drawRaf) cancelAnimationFrame(drawRaf);
       staticLayer = null;
       staticLayerKey = '';
@@ -1826,6 +2275,7 @@ function createController(
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', onPointerCancel);
       canvas.removeEventListener('pointerleave', onPointerLeave);
       canvas.removeEventListener('contextmenu', onContextMenu);
     },
@@ -1845,6 +2295,7 @@ function BoardCanvasImpl({
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const animLayerRef = useRef<HTMLDivElement>(null);
+  const dragLayerRef = useRef<HTMLDivElement>(null);
   const ctrlRef = useRef<(Controller & { setPromoChecker?: (fn: () => boolean) => void }) | null>(null);
   const callbacksRef = useRef({ onMoveRequested, onAnimationFinished });
   callbacksRef.current = { onMoveRequested, onAnimationFinished };
@@ -1877,11 +2328,13 @@ function BoardCanvasImpl({
     const canvas = canvasRef.current;
     const wrap = wrapRef.current;
     const animLayer = animLayerRef.current;
-    if (!canvas || !wrap || !animLayer) return;
+    const dragLayer = dragLayerRef.current;
+    if (!canvas || !wrap || !animLayer || !dragLayer) return;
     const ctrl = createController(
       canvas,
       wrap,
       animLayer,
+      dragLayer,
       callbacksRef,
       setPromo,
       initialTheme,
@@ -1938,6 +2391,7 @@ function BoardCanvasImpl({
     <div className="board-wrap" ref={wrapRef} style={style}>
       <canvas ref={canvasRef} className="board-canvas" />
       <div className="board-anim-layer" ref={animLayerRef} />
+      <div className="board-drag-layer" ref={dragLayerRef} />
       {promo && (
         <>
           <div

@@ -2,11 +2,16 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import type { AppSettings, ParsedGame } from '../types';
 import {
+  ACCENT_COLORS,
   BOARD_THEMES,
   PIECE_STYLES,
+  UI_THEMES,
+  normalizeAccent,
   normalize_piece_style,
+  normalizeUiTheme,
   type BoardTheme,
   type PieceStyle,
+  type UiThemeOption,
 } from '../lib/theme';
 import { PgnError, SAMPLE_PGN, parsePgnText } from '../lib/pgn';
 import { api } from '../lib/engine';
@@ -176,10 +181,43 @@ function PiecePreview({ style }: { style: PieceStyle }) {
   return <div className="mini-board">{cells}</div>;
 }
 
+function UiThemePreview({ theme, accentColor }: { theme: UiThemeOption; accentColor: string }) {
+  const p = theme.preview;
+  return (
+    <div
+      className="ui-theme-preview"
+      style={
+        {
+          backgroundColor: p.bg,
+          borderColor: p.border,
+          '--preview-accent': accentColor,
+        } as CSSProperties
+      }
+    >
+      <div className="ui-theme-preview-head" style={{ backgroundColor: p.surface, borderColor: p.border }}>
+        <span style={{ backgroundColor: p.text }} />
+        <span style={{ backgroundColor: 'var(--preview-accent, #3DDC97)' }} />
+      </div>
+      <div className="ui-theme-preview-body">
+        <div className="ui-theme-preview-card" style={{ backgroundColor: p.surface, borderColor: p.border }}>
+          <span style={{ backgroundColor: p.text }} />
+          <span style={{ backgroundColor: p.muted }} />
+        </div>
+        <div className="ui-theme-preview-card" style={{ backgroundColor: p.surface2, borderColor: p.border }}>
+          <span style={{ backgroundColor: 'var(--preview-accent, #3DDC97)' }} />
+          <span style={{ backgroundColor: p.muted }} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 interface SettingsDialogProps {
   settings: AppSettings;
   onPreviewTheme: (id: string) => void;
   onPreviewPiece: (id: string) => void;
+  onPreviewUiTheme: (id: string) => void;
+  onPreviewAccent: (id: string) => void;
   onCancel: () => void;
   onSave: (next: AppSettings) => void;
 }
@@ -188,6 +226,8 @@ export function SettingsDialog({
   settings,
   onPreviewTheme,
   onPreviewPiece,
+  onPreviewUiTheme,
+  onPreviewAccent,
   onCancel,
   onSave,
 }: SettingsDialogProps) {
@@ -198,6 +238,8 @@ export function SettingsDialog({
   const [depth, setDepth] = useState(Math.max(10, Math.min(20, settings.depth)));
   const [themeId, setThemeId] = useState(settings.boardTheme);
   const [pieceStyle, setPieceStyle] = useState(normalize_piece_style(settings.pieceStyle));
+  const [uiTheme, setUiTheme] = useState(normalizeUiTheme(settings.uiTheme));
+  const [accent, setAccent] = useState(normalizeAccent(settings.accent));
   const [arrows, setArrows] = useState(settings.arrows);
   const [sound, setSound] = useState(settings.sound);
   const [error, setError] = useState('');
@@ -226,6 +268,20 @@ export function SettingsDialog({
     if (normalized === pieceStyle) return;
     setPieceStyle(normalized);
     onPreviewPiece(normalized);
+  };
+
+  const selectUiTheme = (id: string) => {
+    const normalized = normalizeUiTheme(id);
+    if (normalized === uiTheme) return;
+    setUiTheme(normalized);
+    onPreviewUiTheme(normalized);
+  };
+
+  const selectAccent = (id: string) => {
+    const normalized = normalizeAccent(id);
+    if (normalized === accent) return;
+    setAccent(normalized);
+    onPreviewAccent(normalized);
   };
 
   const browse = async () => {
@@ -284,6 +340,8 @@ export function SettingsDialog({
       sound,
       boardTheme: themeId,
       pieceStyle,
+      uiTheme,
+      accent,
     });
   };
 
@@ -294,7 +352,7 @@ export function SettingsDialog({
           <div className="settings-content">
             <div className="dialog-title">Настройки</div>
             <div className="dialog-subtitle">
-              Движок Stockfish, глубина анализа, тема доски, стиль фигур, звук и подсказки на доске.
+              Движок Stockfish, глубина анализа, тема доски, стиль фигур, тема интерфейса, звук и подсказки на доске.
             </div>
 
             {/* --- Движок --- */}
@@ -396,6 +454,47 @@ export function SettingsDialog({
               ))}
             </div>
             <div className="hint">Скин фигур применяется сразу при выборе и сохраняется для следующих запусков.</div>
+
+            {/* --- Тема интерфейса --- */}
+            <div className="settings-section">ТЕМА ИНТЕРФЕЙСА</div>
+            <div className="section-label">Тема окна</div>
+            <div className="options-grid options-grid-4">
+              {UI_THEMES.map((ui) => (
+                <button
+                  key={ui.id}
+                  type="button"
+                  className={`option-card${ui.id === uiTheme ? ' selected' : ''}`}
+                  title={`Тема интерфейса «${ui.title}»`}
+                  onClick={() => selectUiTheme(ui.id)}
+                >
+                  <div className="option-preview">
+                    <UiThemePreview
+                      theme={ui}
+                      accentColor={
+                        (ACCENT_COLORS.find((a) => a.id === accent) || ACCENT_COLORS[0]).color
+                      }
+                    />
+                  </div>
+                  <div className="option-title">{ui.title}</div>
+                </button>
+              ))}
+            </div>
+            <div className="section-label">Акцентный цвет кнопок и выделений</div>
+            <div className="accent-row">
+              {ACCENT_COLORS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`accent-swatch${item.id === accent ? ' selected' : ''}`}
+                  title={`Акцент «${item.title}»`}
+                  onClick={() => selectAccent(item.id)}
+                >
+                  <span className="accent-dot" style={{ backgroundColor: item.color }} />
+                  <span>{item.title}</span>
+                </button>
+              ))}
+            </div>
+            <div className="hint">Тема окна и акцент применяются сразу при выборе и сохраняются для следующих запусков.</div>
 
             <button type="button" className="check-row" onClick={() => setArrows((v) => !v)}>
               <span className={`checkbox${arrows ? ' checked' : ''}`}>

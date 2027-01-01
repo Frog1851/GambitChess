@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
-import type { AnalysisResult, BannerState } from '../types';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import type { AnalysisResult, BannerActionKey, BannerState } from '../types';
 import { ACCENT, AMBER, BLUE, MUTED, RED } from '../lib/theme';
 import { evalBarLabel, evalFraction } from '../lib/analysis';
 import { badgeUrl } from '../lib/pieces';
@@ -8,7 +8,15 @@ import { BoardCanvas, type BoardHandle } from './Board';
 // ---------------------------------------------------------------------------
 // Шкала оценки
 // ---------------------------------------------------------------------------
-function EvalBar({ result, style }: { result: AnalysisResult | null; style: CSSProperties }) {
+function EvalBar({
+  result,
+  visible,
+  height,
+}: {
+  result: AnalysisResult | null;
+  visible: boolean;
+  height: number;
+}) {
   const target = evalFraction(result);
   const label = evalBarLabel(result);
 
@@ -52,8 +60,9 @@ function EvalBar({ result, style }: { result: AnalysisResult | null; style: CSSP
 
   return (
     <div
-      className="eval-bar"
-      style={style}
+      className={`eval-bar${visible ? '' : ' eval-bar-hidden'}`}
+      style={{ height }}
+      aria-hidden={!visible || undefined}
       title={
         'Шкала оценки позиции.\nСветлая часть — перевес белых, тёмная — чёрных.\n' +
         'Число показано с точки зрения белых.'
@@ -83,21 +92,72 @@ const KIND_COLORS: Record<string, string> = {
   error: RED,
 };
 
+const BANNER_EXIT_MS = 260;
+const BANNER_EXIT_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+
 function ResultBanner({
   banner,
   style,
-  onPrimary,
-  onSecondary,
+  onAction,
+  exiting = false,
+  onExitFinished,
 }: {
   banner: BannerState;
   style: CSSProperties;
-  onPrimary: () => void;
-  onSecondary: () => void;
+  onAction: (key: BannerActionKey) => void;
+  exiting?: boolean;
+  onExitFinished?: () => void;
 }) {
   const color = KIND_COLORS[banner.kind] || BLUE;
   const icon = banner.iconKey ? badgeUrl(banner.iconKey) : null;
+  const bannerRef = useRef<HTMLDivElement>(null);
+  const onExitFinishedRef = useRef(onExitFinished);
+  onExitFinishedRef.current = onExitFinished;
+
+  useLayoutEffect(() => {
+    if (!exiting) return;
+    const el = bannerRef.current;
+    if (!el) {
+      onExitFinishedRef.current?.();
+      return;
+    }
+    const anim = el.animate(
+      [
+        { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 },
+        { transform: 'translate3d(0, 36px, 0) scale(0.96)', opacity: 0 },
+      ],
+      { duration: BANNER_EXIT_MS, easing: BANNER_EXIT_EASING, fill: 'both' },
+    );
+    let done = false;
+    let timer: number | null = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      onExitFinishedRef.current?.();
+    };
+    anim.finished.then(finish).catch(() => {});
+    timer = window.setTimeout(finish, BANNER_EXIT_MS + 50);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      try {
+        anim.cancel();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, [exiting]);
+
   return (
-    <div className="result-banner" style={style}>
+    <div
+      ref={bannerRef}
+      className={`result-banner${exiting ? ' result-banner-exit' : ''}`}
+      style={style}
+      aria-hidden={exiting || undefined}
+    >
       <div className="banner-title-row">
         {icon && <img className="banner-icon" src={icon} alt="" draggable={false} />}
         <div className="banner-title" style={{ color }}>
@@ -106,21 +166,17 @@ function ResultBanner({
       </div>
       {banner.subtitle && <div className="banner-sub">{banner.subtitle}</div>}
       <div className="banner-buttons">
-        {banner.showSecondary && (
+        {banner.actions.map((action) => (
           <button
+            key={action.key}
             type="button"
-            className="btn-secondary"
-            disabled={!banner.secondaryEnabled}
-            onClick={onSecondary}
+            className={action.variant === 'primary' ? 'btn-primary' : 'btn-secondary'}
+            disabled={action.disabled || exiting}
+            onClick={() => onAction(action.key)}
           >
-            {banner.secondaryText}
+            {action.text}
           </button>
-        )}
-        {banner.showPrimary && (
-          <button type="button" className="btn-primary" onClick={onPrimary}>
-            {banner.primaryText}
-          </button>
-        )}
+        ))}
       </div>
     </div>
   );
@@ -136,8 +192,9 @@ interface BoardAreaProps {
   evalVisible: boolean;
   evalResult: AnalysisResult | null;
   banner: BannerState | null;
-  onBannerPrimary: () => void;
-  onBannerSecondary: () => void;
+  bannerExiting?: boolean;
+  onBannerAction: (key: BannerActionKey) => void;
+  onBannerExitFinished?: () => void;
   onMoveRequested: (move: { from: string; to: string; promotion?: string }) => void;
   onAnimationFinished: () => void;
   onGeometry: (geometry: { left: number; size: number }) => void;
@@ -153,8 +210,9 @@ export function BoardArea({
   evalVisible,
   evalResult,
   banner,
-  onBannerPrimary,
-  onBannerSecondary,
+  bannerExiting = false,
+  onBannerAction,
+  onBannerExitFinished,
   onMoveRequested,
   onAnimationFinished,
   onGeometry,
@@ -182,11 +240,13 @@ export function BoardArea({
       ? Math.floor(Math.max(200, Math.min(dims.w - leftPad, dims.h)) / 8) * 8
       : 0;
   const totalW = leftPad + size;
-  const x0 = Math.max(0, Math.floor((dims.w - totalW) / 2));
-  const y0 = Math.max(0, Math.floor((dims.h - size) / 2));
+  // Сцена центрирует строку «шкала + доска» флексом: при плавном изменении
+  // ширины/отступа шкалы доска и плашки игроков сдвигаются синхронно.
+  const x0 = Math.max(0, (dims.w - totalW) / 2);
+  const y0 = Math.max(0, (dims.h - size) / 2);
   const boardLeft = x0 + leftPad;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (size <= 0) return;
     onGeometry({ left: boardLeft, size });
     // onGeometry намеренно не в зависимостях: вызывается только при смене геометрии.
@@ -207,26 +267,25 @@ export function BoardArea({
     <div className="board-area" ref={areaRef}>
       {size > 0 && (
         <>
-          {evalVisible && (
-            <EvalBar
-              result={evalResult}
-              style={{ left: x0, top: y0, width: EVAL_W, height: size }}
+          <div className="board-stage">
+            <EvalBar result={evalResult} visible={evalVisible} height={size} />
+            <BoardCanvas
+              handleRef={boardRef}
+              style={{ width: size, height: size }}
+              initialTheme={initialTheme}
+              initialPieceStyle={initialPieceStyle}
+              onMoveRequested={onMoveRequested}
+              onAnimationFinished={onAnimationFinished}
             />
-          )}
-          <BoardCanvas
-            handleRef={boardRef}
-            style={{ left: boardLeft, top: y0, width: size, height: size }}
-            initialTheme={initialTheme}
-            initialPieceStyle={initialPieceStyle}
-            onMoveRequested={onMoveRequested}
-            onAnimationFinished={onAnimationFinished}
-          />
+          </div>
           {banner && bannerStyle && (
             <ResultBanner
+              key={`${banner.kind}:${banner.title}`}
               banner={banner}
               style={bannerStyle}
-              onPrimary={onBannerPrimary}
-              onSecondary={onBannerSecondary}
+              exiting={bannerExiting}
+              onExitFinished={onBannerExitFinished}
+              onAction={onBannerAction}
             />
           )}
         </>

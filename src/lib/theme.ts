@@ -23,6 +23,77 @@ export const VIOLET = '#B79CFF';
 export const ARROW_BEST = '#3DDC97';
 export const ARROW_SECOND = '#5AA9FF';
 
+// ---------------------------------------------------------------------------
+// Темы интерфейса и акцентные цвета (значения CSS-переменных заданы в index.css)
+// ---------------------------------------------------------------------------
+export interface UiThemeOption {
+  id: string;
+  title: string;
+  preview: {
+    bg: string;
+    surface: string;
+    surface2: string;
+    border: string;
+    text: string;
+    muted: string;
+  };
+}
+
+export const UI_THEMES: UiThemeOption[] = [
+  {
+    id: 'dark',
+    title: 'Тёмная (Chess.com)',
+    preview: { bg: '#302E2B', surface: '#262421', surface2: '#3A3835', border: '#4A4743', text: '#F5F3EF', muted: '#B8B4AC' },
+  },
+  {
+    id: 'amoled',
+    title: 'AMOLED Чёрная',
+    preview: { bg: '#000000', surface: '#0A0A0A', surface2: '#151515', border: '#262626', text: '#F2F2F2', muted: '#9A9A9A' },
+  },
+  {
+    id: 'midnight',
+    title: 'Полуночный синий',
+    preview: { bg: '#070D1A', surface: '#0D1628', surface2: '#152340', border: '#24395C', text: '#E8F0FF', muted: '#8FA3C4' },
+  },
+  {
+    id: 'light',
+    title: 'Светлая классика',
+    preview: { bg: '#F1EFEA', surface: '#FFFFFF', surface2: '#F5F3EF', border: '#D5D0C8', text: '#23211F', muted: '#6B665F' },
+  },
+];
+
+export const DEFAULT_UI_THEME = 'dark';
+export const UI_THEME_IDS = UI_THEMES.map((t) => t.id);
+
+export function normalizeUiTheme(id: string | null | undefined): string {
+  const key = String(id ?? '').trim().toLowerCase();
+  return UI_THEME_IDS.includes(key) ? key : DEFAULT_UI_THEME;
+}
+
+export interface AccentOption {
+  id: string;
+  title: string;
+  color: string;
+  hover: string;
+  pressed: string;
+  onAccent: string;
+}
+
+export const ACCENT_COLORS: AccentOption[] = [
+  { id: 'green', title: 'Зелёный', color: '#3DDC97', hover: '#58E7AB', pressed: '#2BC485', onAccent: '#06130E' },
+  { id: 'blue', title: 'Синий', color: '#5AA9FF', hover: '#79B9FF', pressed: '#428FE8', onAccent: '#04101F' },
+  { id: 'purple', title: 'Фиолетовый', color: '#B79CFF', hover: '#C9B4FF', pressed: '#9E80F0', onAccent: '#120A26' },
+  { id: 'orange', title: 'Оранжевый', color: '#FF9A4C', hover: '#FFB06E', pressed: '#E88436', onAccent: '#1F0E02' },
+];
+
+export const DEFAULT_ACCENT = 'green';
+export const ACCENT_IDS = ACCENT_COLORS.map((a) => a.id);
+
+export function normalizeAccent(id: string | null | undefined): string {
+  const key = String(id ?? '').trim().toLowerCase();
+  return ACCENT_IDS.includes(key) ? key : DEFAULT_ACCENT;
+}
+
 export interface BoardTheme {
   id: string;
   title: string;

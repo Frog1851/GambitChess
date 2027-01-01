@@ -1,6 +1,6 @@
 import type { CSSProperties } from 'react';
 import type { Color } from '../types';
-import { ACCENT, AMBER, BLUE, RED, rgba } from '../lib/theme';
+import { formatClock } from '../lib/timeControl';
 
 export type StatusKind = 'accent' | 'amber' | 'red' | 'blue' | 'muted';
 
@@ -11,19 +11,35 @@ interface Props {
   status?: string | null;
   statusKind?: StatusKind;
   material?: number;
+  clockMs?: number | null;
+  clockActive?: boolean;
+  clockTitle?: string;
   style?: CSSProperties;
 }
 
-const STATUS_PALETTE: Record<StatusKind, [string, number, number]> = {
-  accent: [ACCENT, 26, 80],
-  amber: [AMBER, 26, 80],
-  red: [RED, 28, 85],
-  blue: [BLUE, 26, 80],
-  muted: ['#A7B6C8', 20, 50],
+const STATUS_VAR: Record<StatusKind, string> = {
+  accent: 'var(--accent)',
+  amber: 'var(--amber)',
+  red: 'var(--red)',
+  blue: 'var(--blue)',
+  muted: 'var(--status-muted)',
 };
 
-export function PlayerBar({ color, name, subtitle, status, statusKind = 'muted', material = 0, style }: Props) {
-  const [fg, bgA, bdA] = STATUS_PALETTE[statusKind] || STATUS_PALETTE.muted;
+export function PlayerBar({
+  color,
+  name,
+  subtitle,
+  status,
+  statusKind = 'muted',
+  material = 0,
+  clockMs = null,
+  clockActive = false,
+  clockTitle,
+  style,
+}: Props) {
+  const fg = STATUS_VAR[statusKind] || STATUS_VAR.muted;
+  const hasClock = clockMs !== null && clockMs !== undefined;
+  const low = hasClock && (clockMs as number) < 10000;
   return (
     <div className="player-bar" style={style}>
       <div className={`avatar ${color === 'w' ? 'avatar-w' : 'avatar-b'}`}>♚</div>
@@ -37,8 +53,8 @@ export function PlayerBar({ color, name, subtitle, status, statusKind = 'muted',
             className="material-pill"
             title="Перевес по материалу"
             style={{
-              backgroundColor: rgba(ACCENT, 24),
-              borderColor: rgba(ACCENT, 70),
+              backgroundColor: 'color-mix(in srgb, var(--accent) 11%, transparent)',
+              borderColor: 'color-mix(in srgb, var(--accent) 32%, transparent)',
             }}
           >
             +{material}
@@ -48,12 +64,20 @@ export function PlayerBar({ color, name, subtitle, status, statusKind = 'muted',
           <div
             className="status-pill"
             style={{
-              backgroundColor: rgba(fg, bgA),
+              backgroundColor: `color-mix(in srgb, ${fg} 12%, transparent)`,
               color: fg,
-              borderColor: rgba(fg, bdA),
+              borderColor: `color-mix(in srgb, ${fg} 36%, transparent)`,
             }}
           >
             {status}
+          </div>
+        )}
+        {hasClock && (
+          <div
+            className={`player-clock${clockActive ? ' active' : ''}${low ? ' low' : ''}`}
+            title={clockTitle || 'Часы партии'}
+          >
+            {formatClock(clockMs as number)}
           </div>
         )}
       </div>

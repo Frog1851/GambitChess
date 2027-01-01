@@ -15,8 +15,13 @@ export const api = {
   startBatch: (fens: string[], depth: number, timeLimit: number, tag = 'batch') =>
     invoke<number>('start_batch', { fens, depth, timeLimit, tag }),
   cancelAnalysis: () => invoke<void>('cancel_analysis'),
-  requestPlayMove: (requestId: number, fen: string, elo: number, timeLimit: number) =>
-    invoke<void>('request_play_move', { requestId, fen, elo, timeLimit }),
+  requestPlayMove: (
+    requestId: number,
+    fen: string,
+    elo: number,
+    timeLimit: number,
+    maxDelay: number | null = null,
+  ) => invoke<void>('request_play_move', { requestId, fen, elo, timeLimit, maxDelay }),
   shutdownEngines: () => invoke<void>('shutdown_engines'),
   fileExists: (path: string) => invoke<boolean>('file_exists', { path }),
 };

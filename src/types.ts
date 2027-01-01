@@ -66,6 +66,19 @@ export interface PlaySession {
   resultKind: ResultKind;
   engineError: boolean;
   requestId: number;
+  // ---- Контроль времени ----
+  timeControlId: string;
+  /** Начальное время партии в мс (0 — без таймера). */
+  timeInitialMs: number;
+  /** Инкремент за сделанный ход в мс. */
+  timeIncrementMs: number;
+  whiteMs: number;
+  blackMs: number;
+  clockRunning: boolean;
+  /** Момент последнего списания времени (performance.now()). */
+  lastTickMs: number;
+  /** Цвет, просрочивший время (партия завершена по времени). */
+  timeForfeit: Color | null;
 }
 
 export interface ReviewSession {
@@ -94,6 +107,9 @@ export interface AppSettings {
   arrows: boolean;
   boardTheme: string;
   pieceStyle: string;
+  timeControl: string;
+  uiTheme: string;
+  accent: string;
 }
 
 export interface EngineInfo {
@@ -118,15 +134,20 @@ export interface ParsedGame {
   errors: string[];
 }
 
+export type BannerActionKey = 'settings' | 'review' | 'rematch' | 'newGame';
+
+export interface BannerAction {
+  key: BannerActionKey;
+  text: string;
+  variant: 'primary' | 'secondary';
+  disabled?: boolean;
+}
+
 export interface BannerState {
   title: string;
   subtitle: string;
   kind: ResultKind;
-  primaryText: string;
-  secondaryText: string;
-  showPrimary: boolean;
-  showSecondary: boolean;
-  secondaryEnabled: boolean;
+  actions: BannerAction[];
   iconKey: string | null;
 }
 

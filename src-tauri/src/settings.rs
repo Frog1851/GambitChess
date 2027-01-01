@@ -16,6 +16,15 @@ pub const FALLBACK_ELO_MAX: i32 = 3190;
 
 pub const DEFAULT_BOARD_THEME: &str = "classic";
 pub const DEFAULT_PIECE_STYLE: &str = "classic";
+pub const DEFAULT_TIME_CONTROL: &str = "none";
+pub const DEFAULT_UI_THEME: &str = "dark";
+pub const DEFAULT_ACCENT: &str = "green";
+
+pub const TIME_CONTROL_IDS: &[&str] = &[
+    "none", "1+0", "1+1", "2+1", "3+0", "3+2", "5+0", "5+3", "10+0", "10+5", "15+10",
+];
+pub const UI_THEME_IDS: &[&str] = &["dark", "amoled", "midnight", "light"];
+pub const ACCENT_IDS: &[&str] = &["green", "blue", "purple", "orange"];
 
 /// Допустимые идентификаторы тем доски (совпадает с theme.py оригинала).
 pub const BOARD_THEME_IDS: &[&str] = &[
@@ -87,6 +96,9 @@ pub struct AppSettings {
     pub arrows: bool,
     pub board_theme: String,
     pub piece_style: String,
+    pub time_control: String,
+    pub ui_theme: String,
+    pub accent: String,
 }
 
 impl Default for AppSettings {
@@ -102,7 +114,37 @@ impl Default for AppSettings {
             arrows: true,
             board_theme: DEFAULT_BOARD_THEME.to_string(),
             piece_style: DEFAULT_PIECE_STYLE.to_string(),
+            time_control: DEFAULT_TIME_CONTROL.to_string(),
+            ui_theme: DEFAULT_UI_THEME.to_string(),
+            accent: DEFAULT_ACCENT.to_string(),
         }
+    }
+}
+
+pub fn normalize_time_control(id: &str) -> String {
+    let key = id.trim().to_lowercase();
+    if TIME_CONTROL_IDS.contains(&key.as_str()) {
+        key
+    } else {
+        DEFAULT_TIME_CONTROL.to_string()
+    }
+}
+
+pub fn normalize_ui_theme(id: &str) -> String {
+    let key = id.trim().to_lowercase();
+    if UI_THEME_IDS.contains(&key.as_str()) {
+        key
+    } else {
+        DEFAULT_UI_THEME.to_string()
+    }
+}
+
+pub fn normalize_accent(id: &str) -> String {
+    let key = id.trim().to_lowercase();
+    if ACCENT_IDS.contains(&key.as_str()) {
+        key
+    } else {
+        DEFAULT_ACCENT.to_string()
     }
 }
 
@@ -363,6 +405,22 @@ pub fn load_settings(app: &AppHandle) -> AppSettings {
             .unwrap_or(DEFAULT_PIECE_STYLE),
     );
 
+    let time_control = normalize_time_control(
+        json_get(&data, "game/time_control", &null)
+            .as_str()
+            .unwrap_or(DEFAULT_TIME_CONTROL),
+    );
+    let ui_theme = normalize_ui_theme(
+        json_get(&data, "ui/theme", &null)
+            .as_str()
+            .unwrap_or(DEFAULT_UI_THEME),
+    );
+    let accent = normalize_accent(
+        json_get(&data, "ui/accent", &null)
+            .as_str()
+            .unwrap_or(DEFAULT_ACCENT),
+    );
+
     AppSettings {
         engine_path,
         elo,
@@ -374,6 +432,9 @@ pub fn load_settings(app: &AppHandle) -> AppSettings {
         arrows: as_bool(Some(json_get(&data, "ui/arrows", &null)), true),
         board_theme,
         piece_style,
+        time_control,
+        ui_theme,
+        accent,
     }
 }
 
@@ -419,6 +480,18 @@ pub fn save_settings(app: &AppHandle, settings: &AppSettings) {
             "ui/piece_style",
             Value::String(normalize_piece_style(&settings.piece_style)),
         ),
+        (
+            "game/time_control",
+            Value::String(normalize_time_control(&settings.time_control)),
+        ),
+        (
+            "ui/theme",
+            Value::String(normalize_ui_theme(&settings.ui_theme)),
+        ),
+        (
+            "ui/accent",
+            Value::String(normalize_accent(&settings.accent)),
+        ),
     ];
     for (key, value) in values {
         json_put(&mut data, key, value);
@@ -460,5 +533,18 @@ mod tests {
         assert!(!is_valid_board_theme("nope"));
         assert_eq!(BOARD_THEME_IDS.len(), 40);
         assert_eq!(PIECE_STYLE_IDS.len(), 44);
+    }
+
+    #[test]
+    fn time_control_and_appearance_validation() {
+        assert_eq!(normalize_time_control("5+3"), "5+3");
+        assert_eq!(normalize_time_control("15+10"), "15+10");
+        assert_eq!(normalize_time_control("none"), "none");
+        assert_eq!(normalize_time_control("bad"), "none");
+        assert_eq!(normalize_ui_theme("amoled"), "amoled");
+        assert_eq!(normalize_ui_theme("midnight"), "midnight");
+        assert_eq!(normalize_ui_theme("nope"), "dark");
+        assert_eq!(normalize_accent("purple"), "purple");
+        assert_eq!(normalize_accent("nope"), "green");
     }
 }
