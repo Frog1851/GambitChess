@@ -1,0 +1,2405 @@
+// Главное окно GambitChess: игровой режим и разбор партий (порт main_window.py).
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+  useState,
+} from 'react';
+import { Chess, type Move } from 'chess.js';
+import type {
+  AnalysisResult,
+  AppSettings,
+  Arrow,
+  BannerState,
+  CategoryKey,
+  Color,
+  EngineInfo,
+  MoveRecord,
+  ParsedGame,
+  PlaySession,
+  ReviewSession,
+} from './types';
+import { START_FEN } from './types';
+import { ACCENT, AMBER, MUTED, RED, normalize_piece_style } from './lib/theme';
+import {
+  CATEGORIES,
+  CATEGORY_ORDER,
+  analysisArrows,
+  classificationDescription,
+  classifyMove,
+  colorTitleCap,
+  decorateResult,
+  elide,
+  eloLevelName,
+  formatEval,
+  formatNodes,
+  formatPv,
+  formatResultEval,
+  getOutcomeClaimDraw,
+  pluralRu,
+  resetClassifications,
+  resultDescription,
+  resultFromBoard,
+  terminalAnalysis,
+  terminationText,
+  uniqueInOrder,
+} from './lib/analysis';
+import {
+  buildUndoAnimationStages,
+  makeRecord,
+  newPlaySession,
+  newReviewSession,
+  sessionPositions,
+} from './lib/session';
+import { SoundManager } from './lib/sound';
+import {
+  api,
+  subscribeEngineEvents,
+  type AnalysisFailedPayload,
+  type BatchProgressPayload,
+  type PlayMoveReadyPayload,
+} from './lib/engine';
+import { Header } from './components/Header';
+import { PlayerBar, type StatusKind } from './components/PlayerBar';
+import { PlayControlCard, type SideValue } from './components/PlayControlCard';
+import { ReviewControlCard } from './components/ReviewControlCard';
+import {
+  ClassificationCard,
+  type ClassBadge,
+  type ClassView,
+} from './components/ClassificationCard';
+import { LinesCard, type LinesView } from './components/LinesCard';
+import { MovesCard } from './components/MovesCard';
+import { BoardArea } from './components/BoardArea';
+import type { BoardHandle } from './components/Board';
+import { PgnDialog, SettingsDialog } from './components/Dialogs';
+import { Toast, type ToastKind, type ToastState } from './components/Toast';
+
+const LIVE_TIME_LIMIT = 1.8;
+const NAV_TIME_LIMIT = 1.2;
+const BATCH_TIME_LIMIT = 1.0;
+const ENGINE_MOVE_TIME = 0.8;
+const SIDEBAR_WIDTH = 384;
+const START_CARD_WIDTH = 440;
+const INTRO_ANIM_MS = 350;
+const MOVES_INTRO_OFFSET = 36;
+const EASE_OUT_CUBIC = 'cubic-bezier(0.215, 0.61, 0.355, 1)';
+const BOARD_ANIMATION_GUARD_MS = 220;
+
+const PIECE_VALUES: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+
+const DEFAULT_SETTINGS: AppSettings = {
+  enginePath: '',
+  elo: 1800,
+  humanColor: 'white',
+  depth: 14,
+  threads: 2,
+  hashMb: 128,
+  sound: true,
+  arrows: true,
+  boardTheme: 'classic',
+  pieceStyle: 'classic',
+};
+
+type Phase = 'start' | 'game';
+type EngineState = 'starting' | 'ready' | 'failed';
+
+interface BarInfo {
+  color: Color;
+  name: string;
+  subtitle: string;
+  status: string | null;
+  statusKind: StatusKind;
+  material: number;
+}
+
+interface IntroState {
+  nonce: number;
+  startRect: { left: number; top: number; width: number; height: number };
+  rootLeft: number;
+  rootTop: number;
+}
+
+function engineColor(play: PlaySession): Color {
+  return play.humanColor === 'w' ? 'b' : 'w';
+}
+
+function materialDiff(board: Chess): number {
+  let diff = 0;
+  for (const row of board.board()) {
+    for (const cell of row) {
+      if (!cell) continue;
+      const value = PIECE_VALUES[cell.type] || 0;
+      diff += cell.color === 'w' ? value : -value;
+    }
+  }
+  return diff;
+}
+
+// ---------------------------------------------------------------------------
+// Представления карточек (аналоги методов _refresh_* в main_window.py)
+// ---------------------------------------------------------------------------
+function linesFromAnalysis(result: AnalysisResult, fullmove: number, turnWhite: boolean): LinesView {
+  const cp = Math.trunc(result.score_cp ?? 0);
+  if (result.terminal) {
+    if (result.terminal_text === 'Мат') {
+      const color = cp > 0 ? ACCENT : RED;
+      return {
+        evalText: cp > 0 ? '+Мат' : '−Мат',
+        evalColor: color,
+        meta: `Партия завершена · ${terminationText(result.termination || 'CHECKMATE')}`,
+        rows: [null, null],
+        placeholder: 'Мат — продолжений больше нет.',
+      };
+    }
+    return {
+      evalText: 'Ничья',
+      evalColor: AMBER,
+      meta: `Партия завершена · ${terminationText(result.termination || 'STALEMATE')}`,
+      rows: [null, null],
+      placeholder: 'Ничья — продолжений больше нет.',
+    };
+  }
+
+  const color = cp > 0 ? ACCENT : cp < 0 ? RED : MUTED;
+  const depth = Math.trunc(result.depth || 0);
+  const nodes = Math.trunc(result.nodes || 0);
+  const meta = depth ? `глубина ${depth} · ${formatNodes(nodes)}` : 'Оценка Stockfish';
+  const lines = result.lines || [];
+  const rows: LinesView['rows'] = [null, null];
+  const buildRow = (line: (typeof lines)[number] | undefined) => {
+    if (!line) return null;
+    const lineCp = Math.trunc(line.cp ?? 0);
+    const lineColor = lineCp > 0 ? ACCENT : lineCp < 0 ? RED : MUTED;
+    const pv = formatPv(fullmove, turnWhite, [...(line.pv_san || [])], 12) || '…';
+    return { score: formatEval(lineCp, line.mate), color: lineColor, pv };
+  };
+  rows[0] = buildRow(lines[0]);
+  rows[1] = buildRow(lines[1]);
+  const shown = rows.filter(Boolean).length;
+  return {
+    evalText: formatResultEval(result),
+    evalColor: color,
+    meta,
+    rows,
+    placeholder: shown === 0 ? 'Движок не вернул продолжений для этой позиции.' : null,
+  };
+}
+
+function formatMoveLabel(rec: MoveRecord): string {
+  return rec.turnBefore === 'w'
+    ? `${rec.moveNumber}. ${rec.san}`
+    : `${rec.moveNumber}... ${rec.san}`;
+}
+
+export default function App() {
+  const [, forceRender] = useReducer((x: number) => x + 1, 0);
+  const rerender = useCallback(() => forceRender(), []);
+
+  const [ready, setReady] = useState(false);
+  const readyRef = useRef(false);
+  const [phase, setPhaseState] = useState<Phase>('start');
+  const phaseRef = useRef<Phase>('start');
+  const [mode, setModeState] = useState<'play' | 'review'>('play');
+  const modeRef = useRef<'play' | 'review'>('play');
+  const [sidebarVisible, setSidebarVisible] = useState(true);
+  const sidebarVisibleRef = useRef(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsOpenRef = useRef(false);
+  settingsOpenRef.current = settingsOpen;
+  const [pgnOpen, setPgnOpen] = useState(false);
+  const pgnOpenRef = useRef(false);
+  pgnOpenRef.current = pgnOpen;
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const toastIdRef = useRef(0);
+  const [intro, setIntro] = useState<IntroState | null>(null);
+  const introRef = useRef<{ animations: Animation[]; finished: boolean } | null>(null);
+  const introTimerRef = useRef<number | null>(null);
+  const introFadeTimerRef = useRef<number | null>(null);
+  const [boardGeom, setBoardGeom] = useState({ left: 0, size: 0 });
+
+  // ---- Модель (мутабельные ссылки, как в оригинальном Qt-приложении) ----
+  const settingsRef = useRef<AppSettings>({ ...DEFAULT_SETTINGS });
+  const playRef = useRef<PlaySession>(newPlaySession('w', 1800));
+  const playChessRef = useRef<Chess>(new Chess());
+  const reviewRef = useRef<ReviewSession>(newReviewSession());
+  const orientationRef = useRef<Color>('w');
+  const cacheRef = useRef<Map<string, AnalysisResult>>(new Map());
+  const failedFensRef = useRef<Set<string>>(new Set());
+  const lastPgnTextRef = useRef('');
+  const reviewFilterRef = useRef<CategoryKey | null>(null);
+  const undoAnimatingRef = useRef(false);
+  const analysisStateRef = useRef<EngineState>('starting');
+  const playStateRef = useRef<EngineState>('starting');
+  const analysisErrorRef = useRef('');
+  const playErrorRef = useRef('');
+  const analysisInfoRef = useRef<EngineInfo | null>(null);
+  const playInfoRef = useRef<EngineInfo | null>(null);
+  const soundsRef = useRef<SoundManager | null>(null);
+  const boardRef = useRef<BoardHandle | null>(null);
+  const pendingBoardSyncRef = useRef<{ animate: boolean; setupAnimation?: boolean } | null>(null);
+  const pendingFirstEngineMoveRef = useRef(false);
+  const saveTimerRef = useRef<number | null>(null);
+  // Ревизия списка ходов без перебора всей истории на каждом рендере.
+  const movesVersionRef = useRef(0);
+  // Окно анимации доски (220 мс): фоновый анализ не трогает состояние/доску.
+  const boardAnimatingRef = useRef(false);
+  const boardAnimTimerRef = useRef<number | null>(null);
+  const deferredAnalysisRef = useRef<{
+    fens: Set<string>;
+    arrowsCurrent: boolean;
+    needsBadge: boolean;
+    needsRender: boolean;
+    toast: { text: string; kind: ToastKind; duration: number } | null;
+  }>({
+    fens: new Set<string>(),
+    arrowsCurrent: false,
+    needsBadge: false,
+    needsRender: false,
+    toast: null,
+  });
+
+  // ---- DOM-ссылки ----
+  const rootRef = useRef<HTMLDivElement>(null);
+  const leftPanelRef = useRef<HTMLDivElement>(null);
+  const sidebarRef = useRef<HTMLDivElement>(null);
+  const movesHostRef = useRef<HTMLDivElement>(null);
+  const playCardSlotRef = useRef<HTMLDivElement>(null);
+  const overlayCardRef = useRef<HTMLDivElement>(null);
+  const startCardRef = useRef<HTMLDivElement>(null);
+  const handlersRef = useRef<Record<string, (...args: never[]) => void>>({});
+
+  // ======================================================================
+  // Вспомогательные функции модели
+  // ======================================================================
+  function goPhase(p: Phase) {
+    phaseRef.current = p;
+    setPhaseState(p);
+  }
+
+  function setModeBoth(m: 'play' | 'review') {
+    modeRef.current = m;
+    setModeState(m);
+  }
+
+  function showToast(text: string, kind: ToastKind = 'info', duration = 3200) {
+    toastIdRef.current += 1;
+    setToast({ id: toastIdRef.current, text, kind, duration });
+  }
+
+  function playBoard(): Chess {
+    return playChessRef.current;
+  }
+
+  /** O(1): берём готовый FEN из записи хода вместо повторного проигрывания PGN. */
+  function reviewFenAt(index?: number): string {
+    const r = reviewRef.current;
+    if (!r.loaded) return START_FEN;
+    const i = Math.max(0, Math.min(r.records.length, index ?? r.index));
+    if (i <= 0) return r.startFen || START_FEN;
+    return r.records[i - 1].fenAfter || r.startFen || START_FEN;
+  }
+
+  function reviewBoardAt(index?: number): Chess {
+    try {
+      return new Chess(reviewFenAt(index));
+    } catch {
+      return new Chess();
+    }
+  }
+
+  function displayBoard(): Chess {
+    if (modeRef.current === 'review') {
+      return reviewRef.current.loaded ? reviewBoardAt() : new Chess();
+    }
+    return playBoard();
+  }
+
+  function currentFen(): string {
+    if (modeRef.current === 'review') {
+      return reviewRef.current.loaded ? reviewFenAt() : START_FEN;
+    }
+    return playBoard().fen();
+  }
+
+  function hintsVisible(): boolean {
+    if (modeRef.current === 'review') return true;
+    return !!playRef.current.over;
+  }
+
+  function currentBadgeRecord(): MoveRecord | null {
+    if (modeRef.current === 'play') {
+      const recs = playRef.current.records;
+      return recs.length ? recs[recs.length - 1] : null;
+    }
+    if (!reviewRef.current.loaded) return null;
+    const idx = reviewRef.current.index;
+    const recs = reviewRef.current.records;
+    if (idx >= 1 && idx <= recs.length) return recs[idx - 1];
+    return null;
+  }
+
+  // ======================================================================
+  // Обновление доски и стрелок (императивные вызовы BoardHandle)
+  // ======================================================================
+  function applyBoardRefresh(animate: boolean, setupAnimation = false) {
+    const board = boardRef.current;
+    if (!board) {
+      pendingBoardSyncRef.current = { animate, setupAnimation };
+      return;
+    }
+    if (modeRef.current === 'review' && !reviewRef.current.loaded) {
+      board.setMoveBadge(null, null);
+      board.setBoard(
+        START_FEN,
+        null,
+        false,
+        orientationRef.current,
+        'Загрузите партию',
+        'Вставьте PGN с Chess.com или любого сайта — GambitChess разберёт каждый ход, покажет лучшие продолжения и найдёт ошибки.',
+        false,
+      );
+      return;
+    }
+    if (modeRef.current === 'play') {
+      const play = playRef.current;
+      const b = playBoard();
+      const recs = play.records;
+      const last: [string, string] | null = recs.length
+        ? [recs[recs.length - 1].from, recs[recs.length - 1].to]
+        : null;
+      const interactive =
+        !play.over &&
+        !play.engineError &&
+        b.turn() === play.humanColor &&
+        !play.thinking &&
+        !undoAnimatingRef.current &&
+        playStateRef.current !== 'failed';
+      applyMoveBadge();
+      board.setBoard(b.fen(), last, interactive, orientationRef.current, '', '', animate, setupAnimation);
+    } else {
+      const review = reviewRef.current;
+      const recs = review.records;
+      const idx = review.index;
+      const last: [string, string] | null =
+        idx >= 1 && idx <= recs.length ? [recs[idx - 1].from, recs[idx - 1].to] : null;
+      applyMoveBadge();
+      // Доска сама валидирует FEN через new Chess(fen) — без переигровки истории.
+      board.setBoard(reviewFenAt(), last, false, orientationRef.current, '', '', animate);
+    }
+  }
+
+  function applyMoveBadge() {
+    const board = boardRef.current;
+    if (!board) return;
+    const rec = currentBadgeRecord();
+    if (!rec || !rec.classification) board.setMoveBadge(null, null);
+    else board.setMoveBadge(rec.to, rec.classification);
+  }
+
+  function computeCurrentResult(): AnalysisResult | null {
+    const showHints = hintsVisible();
+    const emptyReview = modeRef.current === 'review' && !reviewRef.current.loaded;
+    const fen = currentFen();
+    if (emptyReview || !showHints || failedFensRef.current.has(fen)) return null;
+    return cacheRef.current.get(fen) ?? null;
+  }
+
+  function computeArrows(): Arrow[] {
+    const showHints = hintsVisible();
+    const emptyReview = modeRef.current === 'review' && !reviewRef.current.loaded;
+    const result = computeCurrentResult();
+    if (showHints && settingsRef.current.arrows && result && !emptyReview) {
+      return analysisArrows(result);
+    }
+    return [];
+  }
+
+  function applyArrows() {
+    boardRef.current?.setArrows(computeArrows());
+  }
+
+  function refreshEvalAndArrows() {
+    applyArrows();
+    rerender();
+  }
+
+  function refreshMoveBadgeAndArrowsOnly() {
+    applyMoveBadge();
+    applyArrows();
+  }
+
+  function refreshBoard(animate = true, setupAnimation = false) {
+    if (animate) beginBoardAnimationWindow();
+    applyBoardRefresh(animate, setupAnimation);
+  }
+
+  function refreshPositionView(animate = true, setupAnimation = false) {
+    refreshBoard(animate, setupAnimation);
+    applyMoveBadge();
+    refreshEvalAndArrows();
+  }
+
+  function refreshAll(setupAnimation = false) {
+    refreshPositionView(false, setupAnimation);
+    rerender();
+  }
+
+  // ======================================================================
+  // Анализ: кэш, классификация, запросы
+  // ======================================================================
+  function reclassify(records: MoveRecord[], onlyFen?: string): boolean {
+    let changed = false;
+    for (const rec of records) {
+      // Пришла оценка конкретной позиции — пересчитываем только ходы,
+      // которые в неё входят, а не всю историю партии.
+      if (onlyFen !== undefined && rec.fenBefore !== onlyFen && rec.fenAfter !== onlyFen) continue;
+      const before = cacheRef.current.get(rec.fenBefore);
+      const after = cacheRef.current.get(rec.fenAfter);
+      if (!before || !after) continue;
+      try {
+        const info = classifyMove(rec.fenBefore, rec.uci, before, after);
+        if (!info) continue;
+        const prevClassification = rec.classification;
+        const prevCpl = rec.cpl;
+        rec.classification = info.classification;
+        rec.cpl = info.cpl;
+        rec.bestMoveUci = info.best_move_uci;
+        rec.bestMoveSan = info.best_move_san;
+        rec.bestMoveLabel = info.best_move_label;
+        rec.sacrifice = info.sacrifice;
+        rec.evalBeforeCp = info.eval_before_cp;
+        rec.evalAfterCp = info.eval_after_cp;
+        if (prevClassification !== rec.classification || prevCpl !== rec.cpl) changed = true;
+      } catch {
+        continue;
+      }
+    }
+    if (changed) movesVersionRef.current += 1;
+    return changed;
+  }
+
+  function seedTerminalFen(fen: string) {
+    if (!fen || cacheRef.current.has(fen)) return;
+    const synthetic = terminalAnalysis(fen);
+    if (synthetic) cacheRef.current.set(fen, synthetic);
+  }
+
+  function seedTerminalCache(records: MoveRecord[], startFen?: string) {
+    if (!records.length) return;
+    seedTerminalFen(startFen || records[0].fenBefore);
+    for (const rec of records) seedTerminalFen(rec.fenAfter);
+  }
+
+  // ---- Окно анимации доски и отложенный фоновый анализ --------------------
+  function flushDeferredAnalysis() {
+    const def = deferredAnalysisRef.current;
+    if (
+      def.fens.size === 0 &&
+      !def.arrowsCurrent &&
+      !def.needsBadge &&
+      !def.needsRender &&
+      !def.toast
+    ) {
+      return;
+    }
+    const { arrowsCurrent, needsBadge, needsRender, toast } = def;
+    deferredAnalysisRef.current = {
+      fens: new Set<string>(),
+      arrowsCurrent: false,
+      needsBadge: false,
+      needsRender: false,
+      toast: null,
+    };
+    if (arrowsCurrent) applyArrows();
+    if (needsBadge) applyMoveBadge();
+    if (needsRender) rerender();
+    if (toast) showToast(toast.text, toast.kind, toast.duration);
+  }
+
+  function finishBoardAnimationWindow() {
+    if (boardAnimTimerRef.current !== null) {
+      window.clearTimeout(boardAnimTimerRef.current);
+      boardAnimTimerRef.current = null;
+    }
+    boardAnimatingRef.current = false;
+    flushDeferredAnalysis();
+  }
+
+  function beginBoardAnimationWindow() {
+    boardAnimatingRef.current = true;
+    if (boardAnimTimerRef.current !== null) {
+      window.clearTimeout(boardAnimTimerRef.current);
+    }
+    boardAnimTimerRef.current = window.setTimeout(() => {
+      boardAnimTimerRef.current = null;
+      finishBoardAnimationWindow();
+    }, BOARD_ANIMATION_GUARD_MS);
+  }
+
+  function deferAnalysisFen(fen: string, flags: { arrows?: boolean; badge?: boolean; render?: boolean }) {
+    const def = deferredAnalysisRef.current;
+    if (fen) def.fens.add(fen);
+    if (flags.arrows) def.arrowsCurrent = true;
+    if (flags.badge) def.needsBadge = true;
+    if (flags.render) def.needsRender = true;
+  }
+
+  function neededFens(): string[] {
+    const fens: string[] = [];
+    if (modeRef.current === 'play') {
+      fens.push(playBoard().fen());
+      for (let i = playRef.current.records.length - 1; i >= 0; i--) {
+        const rec = playRef.current.records[i];
+        if (rec.classification !== null) continue;
+        fens.push(rec.fenAfter);
+        fens.push(rec.fenBefore);
+      }
+    } else {
+      const review = reviewRef.current;
+      if (!review.loaded) return [];
+      fens.push(reviewFenAt());
+      const idx = review.index;
+      if (idx > 0) {
+        const rec = review.records[idx - 1];
+        fens.push(rec.fenBefore);
+        fens.push(rec.fenAfter);
+      }
+      if (idx < review.records.length) {
+        const rec = review.records[idx];
+        fens.push(rec.fenAfter);
+      }
+    }
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const fen of fens) {
+      if (seen.has(fen)) continue;
+      seen.add(fen);
+      if (cacheRef.current.has(fen) || failedFensRef.current.has(fen)) continue;
+      out.push(fen);
+    }
+    return out;
+  }
+
+  function requestLive(kind: 'live' | 'nav' = 'live') {
+    if (analysisStateRef.current !== 'ready') return;
+    const fens = neededFens();
+    if (!fens.length) return;
+    const limit = kind === 'nav' ? NAV_TIME_LIMIT : LIVE_TIME_LIMIT;
+    api.analyzeLive(fens, settingsRef.current.depth, limit, 'live').catch(() => {});
+  }
+
+  // ======================================================================
+  // Движки
+  // ======================================================================
+  function startWorkers() {
+    const s = settingsRef.current;
+    analysisStateRef.current = 'starting';
+    playStateRef.current = 'starting';
+    analysisErrorRef.current = '';
+    playErrorRef.current = '';
+    analysisInfoRef.current = null;
+    playInfoRef.current = null;
+    const path = s.enginePath || '';
+    const playHash = Math.max(64, Math.min(256, Math.floor(s.hashMb / 2)));
+    api.startAnalysisEngine(path, s.threads, s.hashMb).catch(() => {});
+    api.startPlayEngine(path, playHash).catch(() => {});
+    rerender();
+  }
+
+  function restartWorkers() {
+    api.cancelAnalysis().catch(() => {});
+    failedFensRef.current.clear();
+    startWorkers();
+  }
+
+  function handleAnalysisEngineReady(info: EngineInfo) {
+    analysisStateRef.current = 'ready';
+    analysisInfoRef.current = info || {};
+    analysisErrorRef.current = '';
+    const review = reviewRef.current;
+    if (review.loaded) {
+      if (modeRef.current === 'review' && review.batchRunning) startReviewBatch();
+      if (modeRef.current === 'review') requestLive('nav');
+    } else if (modeRef.current === 'play') {
+      requestLive();
+    }
+    rerender();
+  }
+
+  function handleAnalysisEngineFailed(message: string) {
+    analysisStateRef.current = 'failed';
+    analysisErrorRef.current = message || 'Не удалось запустить движок.';
+    const review = reviewRef.current;
+    if (review.batchRunning) {
+      review.batchRunning = false;
+      review.batchError = true;
+      review.batchErrorText = 'Анализ недоступен — проверьте движок';
+    }
+    rerender();
+    showToast(analysisErrorRef.current, 'error', 4500);
+  }
+
+  function handlePlayEngineReady(info: EngineInfo) {
+    playStateRef.current = 'ready';
+    playInfoRef.current = info || {};
+    playErrorRef.current = '';
+    if (playRef.current.engineError) {
+      playRef.current.engineError = false;
+    }
+    ensureEngineTurn();
+    rerender();
+  }
+
+  function handlePlayEngineFailed(message: string) {
+    playStateRef.current = 'failed';
+    playErrorRef.current = message || 'Не удалось запустить движок.';
+    if (modeRef.current === 'play') {
+      playRef.current.engineError = true;
+    }
+    rerender();
+    showToast(playErrorRef.current, 'error', 4500);
+  }
+
+  function handleAnalysisReady(raw: AnalysisResult) {
+    const fen = raw.fen;
+    if (!fen) return;
+    if (raw.failed) {
+      failedFensRef.current.add(fen);
+    } else {
+      cacheRef.current.set(fen, decorateResult(raw, fen));
+      failedFensRef.current.delete(fen);
+    }
+    reclassify(playRef.current.records, fen);
+    reclassify(reviewRef.current.records, fen);
+    const isCurrent = fen === currentFen();
+    // Не спамим перерисовками, пока идёт анимация хода (220 мс).
+    if (boardAnimatingRef.current) {
+      deferAnalysisFen(fen, { arrows: isCurrent, badge: true, render: true });
+      return;
+    }
+    if (isCurrent) applyArrows();
+    applyMoveBadge();
+    rerender();
+  }
+
+  function handleAnalysisFailed(payload: AnalysisFailedPayload) {
+    failedFensRef.current.add(payload.fen);
+    const isCurrent = payload.fen === currentFen();
+    if (boardAnimatingRef.current) {
+      deferAnalysisFen(payload.fen, { arrows: isCurrent, render: isCurrent });
+      deferredAnalysisRef.current.toast = {
+        text: `Ошибка анализа: ${payload.message}`,
+        kind: 'error',
+        duration: 3800,
+      };
+      return;
+    }
+    if (isCurrent) refreshEvalAndArrows();
+    showToast(`Ошибка анализа: ${payload.message}`, 'error', 3800);
+  }
+
+  function handleBatchProgress(payload: BatchProgressPayload) {
+    const review = reviewRef.current;
+    if (!review.loaded || payload.batch_id !== review.batchId || !review.batchRunning) return;
+    review.batchDone = payload.done;
+    review.batchTotal = payload.total;
+    if (boardAnimatingRef.current) {
+      deferredAnalysisRef.current.needsRender = true;
+      return;
+    }
+    rerender();
+  }
+
+  function handleBatchFinished(batchId: number) {
+    const review = reviewRef.current;
+    if (!review.loaded || batchId !== review.batchId) return;
+    review.batchRunning = false;
+    if (modeRef.current !== 'review') {
+      if (boardAnimatingRef.current) deferredAnalysisRef.current.needsRender = true;
+      else rerender();
+      return;
+    }
+    const positions = uniqueInOrder(sessionPositions(review));
+    const failed = positions.filter((fen) => !cacheRef.current.has(fen));
+    if (failed.length) {
+      review.batchError = true;
+      review.batchErrorText = `Не удалось оценить ${failed.length} ${pluralRu(failed.length, 'позицию', 'позиции', 'позиций')}`;
+    } else {
+      review.batchError = false;
+      review.batchErrorText = '';
+      review.batchDone = positions.length;
+      review.batchTotal = positions.length;
+    }
+    if (boardAnimatingRef.current) deferredAnalysisRef.current.needsRender = true;
+    else rerender();
+  }
+
+  function handlePlayThinking(requestId: number) {
+    if (requestId !== playRef.current.requestId) return;
+    playRef.current.thinking = true;
+    if (modeRef.current === 'play') rerender();
+  }
+
+  function handlePlayMoveReady(payload: PlayMoveReadyPayload) {
+    const play = playRef.current;
+    if (payload.request_id !== play.requestId || play.over) return;
+    const board = playBoard();
+    if (board.turn() !== engineColor(play)) return;
+    const uci = payload.uci || '';
+    if (uci.length < 4) return;
+    const from = uci.slice(0, 2);
+    const to = uci.slice(2, 4);
+    const promotion = uci.length > 4 ? uci[4] : undefined;
+    let found: Move | undefined;
+    try {
+      found = (board.moves({ verbose: true }) as Move[]).find(
+        (m) => m.from === from && m.to === to && (m.promotion || undefined) === promotion,
+      );
+    } catch {
+      found = undefined;
+    }
+    if (!found) return;
+    play.thinking = false;
+    applyPlayMove(found);
+  }
+
+  // ======================================================================
+  // Игровой режим
+  // ======================================================================
+  function ensureEngineTurn() {
+    if (phaseRef.current === 'start') return;
+    // Если игрок выбрал чёрные на стартовом экране, первый ход Stockfish
+    // делается только после завершения анимации выезда доски.
+    if (pendingFirstEngineMoveRef.current) return;
+    const play = playRef.current;
+    if (play.over || play.engineError || play.thinking) return;
+    if (playStateRef.current !== 'ready') return;
+    const board = playBoard();
+    if (board.turn() === engineColor(play) && getOutcomeClaimDraw(board) === null) {
+      requestEngineMove();
+    }
+  }
+
+  function requestEngineMove() {
+    const play = playRef.current;
+    if (play.over || play.engineError || playStateRef.current !== 'ready') return;
+    const board = playBoard();
+    if (board.turn() !== engineColor(play)) return;
+    play.thinking = true;
+    play.requestId += 1;
+    api
+      .requestPlayMove(play.requestId, board.fen(), settingsRef.current.elo, ENGINE_MOVE_TIME)
+      .catch(() => {});
+    if (modeRef.current === 'play') {
+      refreshBoard(true);
+      rerender();
+    }
+  }
+
+  function playMoveSound(move: Move, afterBoard: Chess, humanMoved: boolean) {
+    if (!settingsRef.current.sound) return;
+    const sounds = soundsRef.current;
+    if (!sounds) return;
+    const flags = move.flags || '';
+    let base: string;
+    if (/[kq]/.test(flags)) base = 'castle';
+    else if (move.promotion) base = 'promote';
+    else if (/[ce]/.test(flags)) base = 'capture';
+    else if (afterBoard.isCheck()) base = 'move-check';
+    else base = humanMoved ? 'move-self' : 'move-opponent';
+    sounds.play(base);
+
+    const isCheck = afterBoard.isCheck();
+    if (isCheck && base !== 'move-check') {
+      window.setTimeout(() => soundsRef.current?.play('move-check'), 90);
+    }
+    if (getOutcomeClaimDraw(afterBoard) !== null) {
+      window.setTimeout(() => soundsRef.current?.play('game-end'), isCheck ? 190 : 170);
+    }
+  }
+
+  function fillPlayResult(board: Chess) {
+    const play = playRef.current;
+    const outcome = getOutcomeClaimDraw(board);
+    play.over = true;
+    play.thinking = false;
+    play.requestId += 1;
+    let title: string;
+    let subtitle: string;
+    let kind: PlaySession['resultKind'];
+    let result: string;
+    if (!outcome) {
+      title = 'Партия завершена';
+      subtitle = '';
+      kind = 'info';
+      result = '*';
+    } else {
+      const termText = terminationText(outcome.termination || '');
+      if (outcome.winner === null) {
+        result = '1/2-1/2';
+        title = 'Ничья';
+        kind = 'draw';
+        subtitle = `${resultDescription(result)} · ${termText}`;
+      } else {
+        const won = outcome.winner === play.humanColor;
+        result = outcome.winner === 'w' ? '1-0' : '0-1';
+        kind = won ? 'win' : 'lose';
+        if (outcome.termination === 'CHECKMATE') {
+          title = won ? 'Мат! Вы победили' : 'Мат. Победил Stockfish';
+        } else {
+          title = won ? 'Вы победили' : 'Победил Stockfish';
+        }
+        subtitle = `${termText} · ${resultDescription(result)}`;
+      }
+    }
+    play.result = result;
+    play.resultTitle = title;
+    play.resultSubtitle = subtitle;
+    play.resultKind = kind;
+  }
+
+  function finishPlay(board: Chess) {
+    fillPlayResult(board);
+    if (modeRef.current === 'play') {
+      refreshPositionView(true);
+      rerender();
+    }
+  }
+
+  function applyPlayMove(move: Move) {
+    const play = playRef.current;
+    const board = playBoard();
+    const humanMoved = board.turn() === play.humanColor;
+    const record = makeRecord(board, move);
+    board.move({ from: move.from, to: move.to, promotion: move.promotion });
+    play.records.push(record);
+    movesVersionRef.current += 1;
+    play.requestId += 1;
+    play.thinking = false;
+    play.over = getOutcomeClaimDraw(board) !== null;
+    // Терминальную позицию проверяем только для нового FEN, а не для всей истории.
+    seedTerminalFen(record.fenAfter);
+    // Пересчитываем классификацию только нового хода (позиции до/после него).
+    reclassify(play.records, record.fenBefore);
+    reclassify(play.records, record.fenAfter);
+
+    if (modeRef.current === 'play') {
+      playMoveSound(move, board, humanMoved);
+    }
+
+    if (play.over) {
+      if (modeRef.current === 'play') finishPlay(board);
+      else {
+        fillPlayResult(board);
+        rerender();
+      }
+      return;
+    }
+
+    if (modeRef.current === 'play') {
+      refreshBoard(true);
+      applyMoveBadge();
+      refreshEvalAndArrows();
+      requestLive();
+    }
+    if (board.turn() === engineColor(play)) {
+      requestEngineMove();
+    }
+  }
+
+  function handleBoardMoveRequested(move: { from: string; to: string; promotion?: string }) {
+    if (modeRef.current !== 'play' || undoAnimatingRef.current) return;
+    const play = playRef.current;
+    if (play.over || play.engineError || play.thinking) return;
+    const board = playBoard();
+    if (board.turn() !== play.humanColor) return;
+    let found: Move | undefined;
+    try {
+      found = (board.moves({ verbose: true }) as Move[]).find(
+        (m) =>
+          m.from === move.from &&
+          m.to === move.to &&
+          (m.promotion || undefined) === (move.promotion || undefined),
+      );
+    } catch {
+      found = undefined;
+    }
+    if (!found) return;
+    applyPlayMove(found);
+  }
+
+  function handleBoardAnimationFinished() {
+    if (undoAnimatingRef.current) {
+      undoAnimatingRef.current = false;
+      if (modeRef.current === 'play') {
+        refreshBoard(false);
+        applyMoveBadge();
+        applyArrows();
+        rerender();
+        ensureEngineTurn();
+      }
+    }
+    // Анимация завершена — применяем накопленные результаты анализа одним разом.
+    finishBoardAnimationWindow();
+  }
+
+  function newPlayGame() {
+    const settings = settingsRef.current;
+    const side = settings.humanColor;
+    let human: Color;
+    if (side === 'white') human = 'w';
+    else if (side === 'black') human = 'b';
+    else human = Math.random() < 0.5 ? 'w' : 'b';
+    const elo = settings.elo;
+
+    const review = reviewRef.current;
+    if (review.batchRunning) {
+      review.batchRunning = false;
+      review.batchId = 0;
+      api.cancelAnalysis().catch(() => {});
+    }
+    setModeBoth('play');
+    undoAnimatingRef.current = false;
+    boardRef.current?.cancelAnimation();
+    playRef.current = newPlaySession(human, elo);
+    movesVersionRef.current += 1;
+    playChessRef.current = new Chess();
+    // Новая партия всегда стартует активной: сбрасываем все блокирующие флаги.
+    playRef.current.over = false;
+    playRef.current.thinking = false;
+    playRef.current.requestId += 1;
+    orientationRef.current = human;
+    boardRef.current?.clearUserMarks();
+
+    const wasStart = phaseRef.current === 'start';
+    if (wasStart) {
+      pendingFirstEngineMoveRef.current = human === 'b';
+      // Доска может ещё не быть смонтирована (BoardArea измеряет размеры
+      // в useEffect), поэтому обязательно ставим отложенную синхронизацию.
+      pendingBoardSyncRef.current = { animate: false };
+      startIntro();
+    } else {
+      pendingFirstEngineMoveRef.current = false;
+      pendingBoardSyncRef.current = { animate: false };
+      refreshAll(true);
+    }
+    soundsRef.current?.play('game-start');
+
+    if (playStateRef.current === 'failed') {
+      pendingFirstEngineMoveRef.current = false;
+      playRef.current.engineError = true;
+      rerender();
+      return;
+    }
+    requestLive();
+    if (!pendingFirstEngineMoveRef.current) ensureEngineTurn();
+    rerender();
+  }
+
+  function onResign() {
+    if (phaseRef.current !== 'game') return;
+    const play = playRef.current;
+    if (modeRef.current !== 'play' || play.over || play.engineError) return;
+    undoAnimatingRef.current = false;
+    boardRef.current?.cancelAnimation();
+    play.over = true;
+    play.thinking = false;
+    play.requestId += 1;
+    const lost = play.humanColor === 'w' ? '0-1' : '1-0';
+    play.result = lost;
+    play.resultKind = 'lose';
+    play.resultTitle = 'Вы сдались';
+    play.resultSubtitle = `${resultDescription(lost)}. Stockfish (${play.elo} ELO) засчитана победа — партию можно разобрать и найти решающие ошибки.`;
+    soundsRef.current?.play('game-end');
+    refreshPositionView();
+    rerender();
+  }
+
+  function onUndo() {
+    if (phaseRef.current !== 'game') return;
+    const play = playRef.current;
+    if (modeRef.current !== 'play' || !play.records.length || undoAnimatingRef.current) return;
+    const board = playBoard();
+    let remove: number;
+    if (board.turn() === play.humanColor) {
+      remove = play.records.length >= 2 ? 2 : 1;
+    } else {
+      remove = 1;
+    }
+    remove = Math.min(remove, play.records.length);
+    const undone = play.records.slice(play.records.length - remove);
+
+    play.requestId += 1;
+    play.thinking = false;
+    play.records.splice(play.records.length - remove, remove);
+    movesVersionRef.current += 1;
+    for (let i = 0; i < remove; i++) {
+      try {
+        board.undo();
+      } catch {
+        break;
+      }
+    }
+
+    play.over = false;
+    play.result = null;
+    play.resultTitle = '';
+    play.resultSubtitle = '';
+    play.resultKind = 'info';
+
+    const stages = buildUndoAnimationStages(undone);
+    const targetBoard = playBoard();
+    const last: [string, string] | null = play.records.length
+      ? [play.records[play.records.length - 1].from, play.records[play.records.length - 1].to]
+      : null;
+
+    if (stages.length && boardRef.current) {
+      undoAnimatingRef.current = true;
+      beginBoardAnimationWindow();
+      applyMoveBadge();
+      boardRef.current.animateUndo(targetBoard.fen(), last, stages, orientationRef.current, 200);
+      refreshEvalAndArrows();
+    } else {
+      refreshPositionView(false);
+    }
+    rerender();
+    requestLive();
+    showToast('Ход отменён', 'info', 1800);
+    if (!undoAnimatingRef.current) {
+      ensureEngineTurn();
+      rerender();
+    }
+  }
+
+  function onEloChanged(value: number) {
+    settingsRef.current.elo = Math.trunc(value);
+    playRef.current.elo = Math.trunc(value);
+    scheduleSave();
+    rerender();
+  }
+
+  function onSideChanged(side: SideValue) {
+    settingsRef.current.humanColor = side;
+    scheduleSave();
+    if (modeRef.current === 'play' && phaseRef.current === 'game') {
+      newPlayGame();
+    } else {
+      rerender();
+    }
+  }
+
+  function flipBoard() {
+    orientationRef.current = orientationRef.current === 'w' ? 'b' : 'w';
+    refreshPositionView(true);
+  }
+
+  function scheduleSave() {
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      api.saveSettings(settingsRef.current).catch(() => {});
+    }, 450);
+  }
+
+  // ======================================================================
+  // Стартовый экран и анимация входа в партию
+  // ======================================================================
+  function startIntro() {
+    const root = rootRef.current;
+    const card = startCardRef.current;
+    let left = 0;
+    let top = 0;
+    let width = START_CARD_WIDTH;
+    let height = 234;
+    const rootLeft = root ? root.getBoundingClientRect().left : 0;
+    const rootTop = root ? root.getBoundingClientRect().top : 0;
+    if (card) {
+      const r = card.getBoundingClientRect();
+      left = r.left - rootLeft;
+      top = r.top - rootTop;
+      width = r.width;
+      height = r.height;
+    }
+    // Сначала переключаем базовый макет в игровое состояние, а оверлей
+    // с карточкой летит поверх него и затем просто исчезает.
+    goPhase('game');
+    setIntro({ nonce: Date.now(), startRect: { left, top, width, height }, rootLeft, rootTop });
+  }
+
+  function flushPendingFirstEngineMove() {
+    const pending = pendingFirstEngineMoveRef.current;
+    pendingFirstEngineMoveRef.current = false;
+    if (pending && modeRef.current === 'play' && phaseRef.current === 'game') {
+      ensureEngineTurn();
+    }
+  }
+
+  function clearIntroTimers() {
+    if (introTimerRef.current !== null) {
+      window.clearTimeout(introTimerRef.current);
+      introTimerRef.current = null;
+    }
+    if (introFadeTimerRef.current !== null) {
+      window.clearTimeout(introFadeTimerRef.current);
+      introFadeTimerRef.current = null;
+    }
+  }
+
+  function finalizeIntro(info: { animations: Animation[]; finished: boolean }) {
+    if (introRef.current !== info) return;
+    clearIntroTimers();
+    introRef.current = null;
+    setIntro(null);
+    if (modeRef.current === 'play') {
+      applyBoardRefresh(false);
+      applyMoveBadge();
+      applyArrows();
+    }
+    rerender();
+  }
+
+  function cancelIntro() {
+    const info = introRef.current;
+    if (info) info.finished = true;
+    clearIntroTimers();
+    setIntro(null);
+    flushPendingFirstEngineMove();
+  }
+
+  function finishIntro() {
+    const info = introRef.current;
+    if (!info || info.finished) return;
+    info.finished = true;
+    if (introTimerRef.current !== null) {
+      window.clearTimeout(introTimerRef.current);
+      introTimerRef.current = null;
+    }
+    flushPendingFirstEngineMove();
+    if (modeRef.current === 'play') {
+      applyBoardRefresh(false);
+      applyMoveBadge();
+      applyArrows();
+    }
+    const slot = playCardSlotRef.current;
+    const overlay = overlayCardRef.current;
+    if (slot) slot.style.visibility = 'visible';
+    if (overlay) {
+      const fade = overlay.animate([{ opacity: 1 }, { opacity: 0 }], {
+        duration: 140,
+        easing: 'ease-out',
+        fill: 'forwards',
+      });
+      info.animations.push(fade);
+      // Страховка на случай, если finished у WAAPI-анимации не сработает.
+      if (introFadeTimerRef.current !== null) {
+        window.clearTimeout(introFadeTimerRef.current);
+      }
+      introFadeTimerRef.current = window.setTimeout(() => {
+        introFadeTimerRef.current = null;
+        finalizeIntro(info);
+      }, 140 + 50);
+      fade.finished
+        .then(() => finalizeIntro(info))
+        .catch(() => finalizeIntro(info));
+      return;
+    }
+    finalizeIntro(info);
+  }
+
+  function dismissStartScreen() {
+    if (phaseRef.current === 'game') return;
+    cancelIntro();
+    goPhase('game');
+    sidebarVisibleRef.current = true;
+    setSidebarVisible(true);
+    pendingBoardSyncRef.current = { animate: false };
+  }
+
+  // ======================================================================
+  // Правая панель (режим фокуса)
+  // ======================================================================
+  function toggleSidebar() {
+    if (phaseRef.current !== 'game') return;
+    setSidebarVisibleTo(!sidebarVisibleRef.current);
+  }
+
+  function setSidebarVisibleTo(visible: boolean) {
+    if (visible === sidebarVisibleRef.current) return;
+    // Закрытие и открытие анимируются CSS-переходами на .sidebar-clip.
+    sidebarVisibleRef.current = visible;
+    setSidebarVisible(visible);
+  }
+
+  // ======================================================================
+  // Режим разбора
+  // ======================================================================
+  function setMode(mode: 'play' | 'review') {
+    if (mode !== 'play' && mode !== 'review') mode = 'play';
+    if (mode === modeRef.current) {
+      rerender();
+      return;
+    }
+    if (phaseRef.current === 'start') {
+      dismissStartScreen();
+    } else if (introRef.current) {
+      cancelIntro();
+    }
+    if (modeRef.current === 'review' && mode === 'play') {
+      api.cancelAnalysis().catch(() => {});
+      const review = reviewRef.current;
+      if (review.loaded && review.batchRunning) {
+        review.batchRunning = false;
+        review.batchId = 0;
+      }
+    }
+    undoAnimatingRef.current = false;
+    boardRef.current?.cancelAnimation();
+    setModeBoth(mode);
+    boardRef.current?.clearUserMarks();
+    refreshAll();
+    if (mode === 'review') {
+      if (reviewRef.current.loaded) beginReviewBatch();
+      requestLive('nav');
+    } else {
+      ensureEngineTurn();
+      requestLive();
+    }
+  }
+
+  function clearAllAnalysis() {
+    cacheRef.current.clear();
+    failedFensRef.current.clear();
+    resetClassifications(playRef.current.records);
+    resetClassifications(reviewRef.current.records);
+    movesVersionRef.current += 1;
+    seedTerminalCache(playRef.current.records);
+    if (reviewRef.current.loaded) seedTerminalCache(reviewRef.current.records, reviewRef.current.startFen);
+  }
+
+  function applyParsedGame(parsed: ParsedGame, rawText?: string): boolean {
+    let board: Chess;
+    try {
+      board = new Chess(parsed.startFen);
+    } catch (err) {
+      showToast(`Некорректная начальная позиция: ${(err as Error).message}`, 'error', 4200);
+      return false;
+    }
+    const records: MoveRecord[] = [];
+    try {
+      for (const move of parsed.moves) {
+        let found: Move | undefined;
+        try {
+          found = (board.moves({ verbose: true }) as Move[]).find(
+            (m) =>
+              m.from === move.from &&
+              m.to === move.to &&
+              (m.promotion || undefined) === (move.promotion || undefined),
+          );
+        } catch {
+          found = undefined;
+        }
+        if (!found) break;
+        records.push(makeRecord(board, move));
+        board.move({ from: move.from, to: move.to, promotion: move.promotion });
+      }
+    } catch (err) {
+      showToast(`Не удалось проиграть партию: ${(err as Error).message}`, 'error', 4200);
+      return false;
+    }
+    if (!records.length) {
+      showToast('В партии нет ходов — проверьте текст PGN.', 'error', 4200);
+      return false;
+    }
+    let result = ['1-0', '0-1', '1/2-1/2'].includes(parsed.result) ? parsed.result : '*';
+    if (result === '*') {
+      const boardResult = resultFromBoard(board);
+      if (boardResult !== '*') result = boardResult;
+    }
+    const headers: Record<string, string> = { ...parsed.headers, Result: result };
+    reviewRef.current = {
+      ...newReviewSession(),
+      records,
+      headers,
+      result,
+      startFen: parsed.startFen,
+      index: 0,
+      loaded: true,
+    };
+    failedFensRef.current.clear();
+    seedTerminalCache(records, parsed.startFen);
+    reclassify(records);
+    setModeBoth('review');
+    orientationRef.current = 'w';
+    boardRef.current?.clearUserMarks();
+    reviewFilterRef.current = null;
+    api.cancelAnalysis().catch(() => {});
+    refreshAll();
+    beginReviewBatch();
+    requestLive('nav');
+    const count = records.length;
+    showToast(
+      `Партия загружена: ${count} ${pluralRu(count, 'ход', 'хода', 'ходов')}. Идёт разбор…`,
+      'success',
+      3000,
+    );
+    if (rawText !== undefined) lastPgnTextRef.current = rawText;
+    return true;
+  }
+
+  function onAnalyzeClicked() {
+    const review = reviewRef.current;
+    if (!review.loaded) return;
+    const positions = uniqueInOrder(sessionPositions(review));
+    for (const fen of positions) {
+      cacheRef.current.delete(fen);
+      failedFensRef.current.delete(fen);
+    }
+    resetClassifications(review.records);
+    movesVersionRef.current += 1;
+    seedTerminalCache(review.records, review.startFen);
+    refreshAll();
+    beginReviewBatch();
+  }
+
+  function beginReviewBatch() {
+    const review = reviewRef.current;
+    if (!review.loaded) return;
+    seedTerminalCache(review.records, review.startFen);
+    const positions = uniqueInOrder(sessionPositions(review));
+    const missing = positions.filter((fen) => !cacheRef.current.has(fen) && !failedFensRef.current.has(fen));
+    review.batchError = false;
+    review.batchErrorText = '';
+    if (!missing.length) {
+      review.batchRunning = false;
+      review.batchId = 0;
+      review.batchDone = positions.length;
+      review.batchTotal = positions.length;
+      rerender();
+      return;
+    }
+    review.batchRunning = true;
+    review.batchTotal = missing.length;
+    review.batchDone = 0;
+    rerender();
+    startReviewBatch();
+  }
+
+  function startReviewBatch() {
+    const review = reviewRef.current;
+    if (!review.loaded || analysisStateRef.current !== 'ready') return;
+    seedTerminalCache(review.records, review.startFen);
+    const positions = uniqueInOrder(sessionPositions(review));
+    const missing = positions.filter((fen) => !cacheRef.current.has(fen) && !failedFensRef.current.has(fen));
+    if (!missing.length) {
+      review.batchRunning = false;
+      review.batchDone = positions.length;
+      review.batchTotal = positions.length;
+      rerender();
+      return;
+    }
+    review.batchRunning = true;
+    review.batchError = false;
+    review.batchErrorText = '';
+    review.batchDone = 0;
+    review.batchTotal = missing.length;
+    api
+      .startBatch(missing, settingsRef.current.depth, BATCH_TIME_LIMIT, 'batch')
+      .then((batchId) => {
+        review.batchId = batchId;
+        rerender();
+      })
+      .catch(() => {
+        review.batchRunning = false;
+        review.batchError = true;
+        review.batchErrorText = 'Анализ недоступен — проверьте движок';
+        rerender();
+      });
+    rerender();
+  }
+
+  function reviewGoto(index: number) {
+    const review = reviewRef.current;
+    if (!review.loaded) return;
+    const newIndex = Math.max(0, Math.min(review.records.length, Math.trunc(index)));
+    if (newIndex === review.index) return;
+    review.index = newIndex;
+    refreshPositionView(true);
+    requestLive('nav');
+  }
+
+  function onNavClicked(key: 'first' | 'prev' | 'next' | 'last') {
+    const review = reviewRef.current;
+    if (modeRef.current !== 'review' || !review.loaded) return;
+    if (key === 'first') reviewGoto(0);
+    else if (key === 'prev') reviewGoto(review.index - 1);
+    else if (key === 'next') reviewGoto(review.index + 1);
+    else if (key === 'last') reviewGoto(review.records.length);
+  }
+
+  function onPlySelected(ply: number) {
+    if (modeRef.current !== 'review' || !reviewRef.current.loaded) return;
+    reviewGoto(ply);
+  }
+
+  function convertPlayToReview() {
+    const play = playRef.current;
+    if (!play.records.length) {
+      showToast('Сначала сыграйте партию — разбирать пока нечего.', 'warning');
+      return;
+    }
+    const human = play.humanColor;
+    const elo = play.elo;
+    const engineName = `Stockfish (${elo} ELO)`;
+    const white = human === 'w' ? 'Вы' : engineName;
+    const black = human === 'b' ? 'Вы' : engineName;
+    const result = play.result || '*';
+    reviewRef.current = {
+      ...newReviewSession(),
+      records: [...play.records],
+      headers: { Event: 'Матч со Stockfish', White: white, Black: black, Result: result },
+      result,
+      startFen: START_FEN,
+      index: play.records.length,
+      loaded: true,
+    };
+    setModeBoth('review');
+    boardRef.current?.clearUserMarks();
+    reviewFilterRef.current = null;
+    api.cancelAnalysis().catch(() => {});
+    seedTerminalCache(reviewRef.current.records, reviewRef.current.startFen);
+    reclassify(reviewRef.current.records);
+    refreshAll();
+    beginReviewBatch();
+    requestLive('nav');
+    showToast('Партия открыта в режиме разбора', 'success', 2600);
+  }
+
+  // ======================================================================
+  // Настройки
+  // ======================================================================
+  function openSettings() {
+    setSettingsOpen(true);
+  }
+
+  function previewTheme(themeId: string) {
+    boardRef.current?.setTheme(themeId);
+  }
+
+  function previewPiece(styleId: string) {
+    boardRef.current?.setPieceStyle(normalize_piece_style(styleId));
+  }
+
+  function cancelSettings() {
+    const s = settingsRef.current;
+    boardRef.current?.setTheme(s.boardTheme);
+    boardRef.current?.setPieceStyle(normalize_piece_style(s.pieceStyle));
+    setSettingsOpen(false);
+  }
+
+  function saveSettingsFromDialog(next: AppSettings) {
+    const old = settingsRef.current;
+    settingsRef.current = next;
+    setSettingsOpen(false);
+    api.saveSettings(next).catch(() => {});
+    boardRef.current?.setTheme(next.boardTheme);
+    boardRef.current?.setPieceStyle(normalize_piece_style(next.pieceStyle));
+    soundsRef.current?.set_enabled(next.sound);
+
+    const workersDirty =
+      next.enginePath !== old.enginePath ||
+      next.threads !== old.threads ||
+      next.hashMb !== old.hashMb ||
+      analysisStateRef.current === 'failed' ||
+      playStateRef.current === 'failed';
+    const depthChanged = next.depth !== old.depth;
+    const review = reviewRef.current;
+    if (depthChanged) {
+      clearAllAnalysis();
+      if (review.loaded) {
+        review.batchRunning = true;
+        review.batchId = 0;
+      }
+    }
+    if (workersDirty) restartWorkers();
+    rerender();
+    if (modeRef.current === 'review') {
+      if (review.loaded && (depthChanged || workersDirty || review.batchRunning)) beginReviewBatch();
+      requestLive('nav');
+    } else {
+      requestLive();
+    }
+    showToast('Настройки сохранены', 'success', 2400);
+  }
+
+  // ======================================================================
+  // Построение представлений для рендера
+  // ======================================================================
+  function enginePill(): { text: string; color: string; tip: string } {
+    const a = analysisStateRef.current;
+    const p = playStateRef.current;
+    if (p === 'ready' && a === 'ready') {
+      const info = analysisInfoRef.current || playInfoRef.current || ({ name: 'Stockfish' } as EngineInfo);
+      const name = elide(String(info.name || 'Stockfish'), 18);
+      const s = settingsRef.current;
+      let tip = `${name} подключён по UCI.\nГлубина анализа: ${s.depth}, потоков: ${s.threads}.`;
+      tip += '\nДиапазон ELO: 100–3190 (ниже 1320 — щадящий режим).';
+      return { text: `${name} · готов`, color: ACCENT, tip };
+    }
+    if (p === 'ready' && a === 'failed') {
+      return {
+        text: 'Stockfish · анализ недоступен',
+        color: AMBER,
+        tip: 'Игра против Stockfish работает, но анализ позиций недоступен.\n' + analysisErrorRef.current,
+      };
+    }
+    if (a === 'ready' && p === 'failed') {
+      return {
+        text: 'Stockfish · игра недоступна',
+        color: AMBER,
+        tip: 'Анализ и разбор работают, но сыграть партию нельзя.\n' + playErrorRef.current,
+      };
+    }
+    if (a === 'failed' && p === 'failed') {
+      return {
+        text: 'Stockfish · недоступен',
+        color: RED,
+        tip:
+          [analysisErrorRef.current, playErrorRef.current].filter(Boolean).join('\n') ||
+          'Не удалось запустить движок.',
+      };
+    }
+    return { text: 'Stockfish · запуск…', color: AMBER, tip: 'Запуск движка Stockfish по UCI…' };
+  }
+
+  function computeLinesView(): LinesView | null {
+    const showHints = hintsVisible();
+    if (!showHints) return null;
+    const pending = (meta: string, placeholder: string): LinesView => ({
+      evalText: '—',
+      evalColor: MUTED,
+      meta,
+      rows: [null, null],
+      placeholder,
+    });
+    const r = reviewRef.current;
+    if (modeRef.current === 'review' && !r.loaded) {
+      return pending(
+        'Ожидание партии',
+        'Загрузите PGN — здесь появятся лучшие продолжения Stockfish и оценка позиции.',
+      );
+    }
+    const fen = currentFen();
+    const result = failedFensRef.current.has(fen) ? undefined : cacheRef.current.get(fen);
+    if (result) {
+      const board = displayBoard();
+      return linesFromAnalysis(result, board.moveNumber(), board.turn() === 'w');
+    }
+    if (analysisStateRef.current === 'starting') {
+      return pending('Движок запускается…', 'Подключение к Stockfish по протоколу UCI…');
+    }
+    if (analysisStateRef.current === 'failed') {
+      return {
+        evalText: '—',
+        evalColor: MUTED,
+        meta: 'Движок недоступен',
+        rows: [null, null],
+        placeholder: 'Проверьте путь к Stockfish в настройках и перезапустите движок.',
+      };
+    }
+    if (failedFensRef.current.has(fen)) {
+      return {
+        evalText: '—',
+        evalColor: MUTED,
+        meta: 'Не удалось оценить позицию',
+        rows: [null, null],
+        placeholder: 'Проверьте путь к Stockfish в настройках и перезапустите движок.',
+      };
+    }
+    return pending('Анализ позиции…', 'Stockfish ищет лучшие продолжения.');
+  }
+
+  function computeClassView(): ClassView | null {
+    const showHints = hintsVisible();
+    if (!showHints) return null;
+
+    const empty = (title: string, description: string, symbol = '–', color = MUTED): ClassView => ({
+      caption: 'ОЦЕНКА ХОДА',
+      title,
+      titleColor: '#EAF0F7',
+      description,
+      badge: { type: 'text', text: symbol, color },
+      tooltip: '',
+    });
+    const unavailable = (
+      title = 'Анализ недоступен',
+      description = 'Stockfish не подключён. Проверьте путь к движку в настройках.',
+    ): ClassView => ({
+      caption: 'ОЦЕНКА ХОДА',
+      title,
+      titleColor: '#EAF0F7',
+      description,
+      badge: { type: 'text', text: '—', color: MUTED },
+      tooltip: description,
+    });
+
+    let rec: MoveRecord | null = null;
+    if (modeRef.current === 'review') {
+      const review = reviewRef.current;
+      if (!review.loaded) {
+        return empty(
+          'Партия не загружена',
+          'Вставьте PGN или выберите пример — GambitChess оценит каждый ход и объяснит ошибки.',
+        );
+      }
+      const idx = review.index;
+      if (idx <= 0) {
+        return empty(
+          'Начальная позиция',
+          `Ходов в партии: ${review.records.length}. Нажмите ▶ или выберите ход в списке.`,
+        );
+      }
+      rec = review.records[idx - 1];
+    } else {
+      const play = playRef.current;
+      if (!play.records.length) {
+        return empty(
+          'Начальная позиция',
+          'Сделайте ход — Stockfish оценит позицию и подскажет лучший ход.',
+        );
+      }
+      rec = play.records[play.records.length - 1];
+    }
+
+    if (rec.classification) {
+      const key = rec.classification;
+      const info = CATEGORIES[key];
+      const cpl = Math.trunc(rec.cpl || 0);
+      const desc = classificationDescription(key, cpl, rec.bestMoveLabel);
+      const badge: ClassBadge = { type: 'icon', key, symbol: info.symbol, color: info.color };
+      return {
+        caption: `ХОД ${formatMoveLabel(rec)} · ОЦЕНКА`,
+        title: key === 'brilliant' || key === 'best' || key === 'excellent' ? `${info.label} ход` : info.label,
+        titleColor: info.color,
+        description: desc,
+        badge,
+        tooltip: `${info.label}: потеря ${(cpl / 100).toFixed(2)} пешки. ${desc}`,
+      };
+    }
+    if (analysisStateRef.current === 'failed') return unavailable();
+    if (failedFensRef.current.has(rec.fenBefore) || failedFensRef.current.has(rec.fenAfter)) {
+      return unavailable(
+        'Оценка недоступна',
+        `Не удалось оценить ход ${rec.san}: Stockfish не ответил. Выберите ход ещё раз или проверьте движок.`,
+      );
+    }
+    return {
+      caption: 'ОЦЕНКА ХОДА',
+      title: 'Анализ хода…',
+      titleColor: '#EAF0F7',
+      description: `${rec.san}: Stockfish оценивает позицию и ищет лучший ход.`,
+      badge: { type: 'text', text: '…', color: MUTED },
+      tooltip: 'Ход ещё не оценён',
+    };
+  }
+
+  function computePlayerBars(): { top: BarInfo; bottom: BarInfo } {
+    const board = displayBoard();
+    const info = {} as Record<Color, BarInfo>;
+    if (modeRef.current === 'play') {
+      const play = playRef.current;
+      const diff = materialDiff(board);
+      const colors: Color[] = ['w', 'b'];
+      for (const color of colors) {
+        const isHuman = color === play.humanColor;
+        let name: string;
+        let sub: string;
+        if (isHuman) {
+          name = 'Вы';
+          sub = colorTitleCap(color);
+        } else {
+          name = 'Stockfish';
+          sub = `${colorTitleCap(color)} · ${play.elo} ELO · ${eloLevelName(play.elo)}`;
+        }
+        let status: string | null = null;
+        let kind: StatusKind = 'muted';
+        if (play.over) {
+          /* без статуса */
+        } else if (play.engineError) {
+          if (!isHuman) {
+            status = 'Нет связи';
+            kind = 'red';
+          }
+        } else if (board.turn() === color) {
+          if (isHuman) {
+            status = 'Ваш ход';
+            kind = 'accent';
+          } else if (play.thinking) {
+            status = 'Думает…';
+            kind = 'amber';
+          } else if (playStateRef.current === 'starting') {
+            status = 'Запуск…';
+            kind = 'amber';
+          } else {
+            status = 'Ход Stockfish';
+            kind = 'muted';
+          }
+        }
+        const adv = color === 'w' ? diff : -diff;
+        info[color] = {
+          color,
+          name: elide(name, 26),
+          subtitle: elide(sub, 38),
+          status,
+          statusKind: kind,
+          material: Math.max(0, adv),
+        };
+      }
+    } else {
+      const review = reviewRef.current;
+      const headers = review.loaded ? review.headers : {};
+      const diff = review.loaded ? materialDiff(board) : 0;
+      const colors: Color[] = ['w', 'b'];
+      for (const color of colors) {
+        const defaultName = color === 'w' ? 'Белые' : 'Чёрные';
+        const rawName = headers[color === 'w' ? 'White' : 'Black'] || '';
+        const trimmed = rawName.trim();
+        let name = trimmed && !['?', '??', '???'].includes(trimmed) ? trimmed : defaultName;
+        if (!name) name = defaultName;
+        let status: string | null = null;
+        let kind: StatusKind = 'muted';
+        if (
+          review.loaded &&
+          review.index < review.records.length &&
+          board.turn() === color &&
+          getOutcomeClaimDraw(board) === null
+        ) {
+          status = 'Ходит';
+          kind = 'blue';
+        }
+        const adv = color === 'w' ? diff : -diff;
+        const sub = review.loaded ? colorTitleCap(color) : 'Партия не загружена';
+        info[color] = {
+          color,
+          name: elide(name, 26),
+          subtitle: sub,
+          status,
+          statusKind: kind,
+          material: Math.max(0, adv),
+        };
+      }
+    }
+    const bottomColor = orientationRef.current;
+    const topColor: Color = bottomColor === 'w' ? 'b' : 'w';
+    return { top: info[topColor], bottom: info[bottomColor] };
+  }
+
+  function computeBanner(): BannerState | null {
+    if (modeRef.current !== 'play') return null;
+    const play = playRef.current;
+    if (play.engineError && !play.over) {
+      return {
+        title: 'Stockfish недоступен',
+        subtitle:
+          (playErrorRef.current || 'Не удалось подключиться к движку.') +
+          ' Проверьте путь к Stockfish в настройках — партия продолжится после подключения.',
+        kind: 'error',
+        primaryText: 'Настройки',
+        secondaryText: 'Разобрать партию',
+        showPrimary: true,
+        showSecondary: !!play.records.length,
+        secondaryEnabled: !!play.records.length,
+        iconKey: null,
+      };
+    }
+    if (play.over) {
+      let iconKey: string | null = null;
+      if (play.resultKind === 'draw') iconKey = 'draw_white';
+      else if ((play.resultTitle || '').includes('Мат')) {
+        iconKey = play.result === '1-0' ? 'checkmate_white' : 'checkmate_black';
+      }
+      return {
+        title: play.resultTitle || 'Партия завершена',
+        subtitle: play.resultSubtitle || '',
+        kind: play.resultKind,
+        primaryText: 'Новая партия',
+        secondaryText: 'Разобрать партию',
+        showPrimary: true,
+        showSecondary: true,
+        secondaryEnabled: !!play.records.length,
+        iconKey,
+      };
+    }
+    return null;
+  }
+
+  function onBannerPrimary() {
+    if (modeRef.current === 'play' && playRef.current.engineError && !playRef.current.over) {
+      openSettings();
+    } else {
+      newPlayGame();
+    }
+  }
+
+  function onBannerSecondary() {
+    convertPlayToReview();
+  }
+
+  function handleGeometry(g: { left: number; size: number }) {
+    setBoardGeom((prev) => (prev.left === g.left && prev.size === g.size ? prev : g));
+  }
+
+  // ======================================================================
+  // Эффекты: инициализация, события движка, клавиатура, интро-анимация
+  // ======================================================================
+  handlersRef.current = {
+    onAnalysisEngineReady: handleAnalysisEngineReady as (...args: never[]) => void,
+    onAnalysisEngineFailed: handleAnalysisEngineFailed as (...args: never[]) => void,
+    onPlayEngineReady: handlePlayEngineReady as (...args: never[]) => void,
+    onPlayEngineFailed: handlePlayEngineFailed as (...args: never[]) => void,
+    onAnalysisReady: handleAnalysisReady as (...args: never[]) => void,
+    onAnalysisFailed: handleAnalysisFailed as (...args: never[]) => void,
+    onBatchProgress: handleBatchProgress as (...args: never[]) => void,
+    onBatchFinished: handleBatchFinished as (...args: never[]) => void,
+    onPlayThinking: handlePlayThinking as (...args: never[]) => void,
+    onPlayMoveReady: handlePlayMoveReady as (...args: never[]) => void,
+    toggleSidebar: toggleSidebar as (...args: never[]) => void,
+    flipBoard: flipBoard as (...args: never[]) => void,
+    reviewGoto: reviewGoto as (...args: never[]) => void,
+    onNavClicked: onNavClicked as (...args: never[]) => void,
+  };
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    (async () => {
+      let loaded: AppSettings;
+      try {
+        loaded = await api.loadSettings();
+      } catch {
+        loaded = { ...DEFAULT_SETTINGS };
+      }
+      if (disposed) return;
+      settingsRef.current = { ...DEFAULT_SETTINGS, ...loaded };
+      playRef.current = newPlaySession('w', settingsRef.current.elo);
+      playChessRef.current = new Chess();
+      soundsRef.current = new SoundManager(settingsRef.current.sound);
+      try {
+        unlisten = await subscribeEngineEvents({
+          onAnalysisEngineReady: (info) => (handlersRef.current.onAnalysisEngineReady as unknown as (i: EngineInfo) => void)?.(info),
+          onAnalysisEngineFailed: (msg) => (handlersRef.current.onAnalysisEngineFailed as unknown as (m: string) => void)?.(msg),
+          onPlayEngineReady: (info) => (handlersRef.current.onPlayEngineReady as unknown as (i: EngineInfo) => void)?.(info),
+          onPlayEngineFailed: (msg) => (handlersRef.current.onPlayEngineFailed as unknown as (m: string) => void)?.(msg),
+          onAnalysisReady: (res) => (handlersRef.current.onAnalysisReady as unknown as (r: AnalysisResult) => void)?.(res as AnalysisResult),
+          onAnalysisFailed: (p) => (handlersRef.current.onAnalysisFailed as unknown as (p: AnalysisFailedPayload) => void)?.(p),
+          onBatchProgress: (p) => (handlersRef.current.onBatchProgress as unknown as (p: BatchProgressPayload) => void)?.(p),
+          onBatchFinished: (id) => (handlersRef.current.onBatchFinished as unknown as (id: number) => void)?.(id),
+          onPlayThinking: (id) => (handlersRef.current.onPlayThinking as unknown as (id: number) => void)?.(id),
+          onPlayMoveReady: (p) => (handlersRef.current.onPlayMoveReady as unknown as (p: PlayMoveReadyPayload) => void)?.(p),
+        });
+      } catch {
+        /* события недоступны (например, вне Tauri) */
+      }
+      if (disposed) {
+        unlisten?.();
+        return;
+      }
+      readyRef.current = true;
+      setReady(true);
+      startWorkers();
+      soundsRef.current?.play('game-start');
+    })();
+
+    return () => {
+      disposed = true;
+      readyRef.current = false;
+      unlisten?.();
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (boardAnimTimerRef.current !== null) {
+        window.clearTimeout(boardAnimTimerRef.current);
+        boardAnimTimerRef.current = null;
+      }
+      const s = settingsRef.current;
+      api.saveSettings(s).catch(() => {});
+      api.shutdownEngines().catch(() => {});
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Клавиатура: F / Tab / F11 / навигация по партии.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!readyRef.current) return;
+      if (settingsOpenRef.current || pgnOpenRef.current) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || target?.isContentEditable) return;
+      if (e.defaultPrevented) return;
+
+      if (e.key === 'F11' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        e.preventDefault();
+        (handlersRef.current.toggleSidebar as unknown as () => void)?.();
+        return;
+      }
+      if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        e.preventDefault();
+        (handlersRef.current.toggleSidebar as unknown as () => void)?.();
+        return;
+      }
+      if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+      if (e.code === 'KeyF') {
+        e.preventDefault();
+        (handlersRef.current.flipBoard as unknown as () => void)?.();
+        return;
+      }
+      const review = reviewRef.current;
+      if (modeRef.current === 'review' && review.loaded) {
+        const goto = handlersRef.current.reviewGoto as unknown as (i: number) => void;
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          goto(review.index - 1);
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          goto(review.index + 1);
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          goto(0);
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          goto(review.records.length);
+        } else if (e.key === 'PageUp') {
+          e.preventDefault();
+          goto(review.index - 5);
+        } else if (e.key === 'PageDown') {
+          e.preventDefault();
+          goto(review.index + 5);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Синхронизация доски после монтирования (выход из стартового экрана / интро).
+  useLayoutEffect(() => {
+    if (!ready) return;
+    if (pendingBoardSyncRef.current && boardRef.current && phaseRef.current !== 'start') {
+      const { animate, setupAnimation } = pendingBoardSyncRef.current;
+      pendingBoardSyncRef.current = null;
+      applyBoardRefresh(animate, !!setupAnimation);
+      applyMoveBadge();
+      applyArrows();
+    }
+  });
+
+  // Анимация перехода со стартового экрана в игровой режим.
+  // Базовый макет уже в состоянии 'game'; оверлей летит к слоту карточки
+  // и после завершения плавно исчезает — стартовый экран не возвращается.
+  useLayoutEffect(() => {
+    if (!intro) return;
+    const root = rootRef.current;
+    const overlay = overlayCardRef.current;
+    const slot = playCardSlotRef.current;
+    const left = leftPanelRef.current;
+    const moves = movesHostRef.current;
+    const sidebar = sidebarRef.current;
+    if (!root || !overlay || !slot || !left || !moves || !sidebar) {
+      setIntro(null);
+      flushPendingFirstEngineMove();
+      return;
+    }
+    const rootRect = root.getBoundingClientRect();
+    const rel = (r: { left: number; top: number; width: number; height: number }) => ({
+      left: r.left - rootRect.left,
+      top: r.top - rootRect.top,
+      width: r.width,
+      height: r.height,
+    });
+    const from = intro.startRect;
+    const slotRect = slot.getBoundingClientRect();
+    const target = rel(slotRect);
+    const leftRect = left.getBoundingClientRect();
+    const leftTop = leftRect.top - rootRect.top;
+    const startTy = Math.max(0, rootRect.height - leftTop);
+
+    const anims: Animation[] = [];
+    anims.push(
+      sidebar.animate([{ width: '0px' }, { width: `${SIDEBAR_WIDTH}px` }], {
+        duration: INTRO_ANIM_MS,
+        easing: EASE_OUT_CUBIC,
+        fill: 'both',
+      }),
+    );
+    anims.push(
+      overlay.animate(
+        [
+          { left: `${from.left}px`, top: `${from.top}px`, width: `${from.width}px`, height: `${from.height}px` },
+          { left: `${target.left}px`, top: `${target.top}px`, width: `${target.width}px`, height: `${target.height}px` },
+        ],
+        { duration: INTRO_ANIM_MS, easing: EASE_OUT_CUBIC, fill: 'both' },
+      ),
+    );
+    anims.push(
+      left.animate(
+        [
+          { transform: `translateY(${startTy}px)`, opacity: 0 },
+          { transform: 'translateY(0px)', opacity: 1 },
+        ],
+        { duration: INTRO_ANIM_MS, easing: EASE_OUT_CUBIC, fill: 'both' },
+      ),
+    );
+    anims.push(
+      moves.animate(
+        [
+          { transform: `translateY(${MOVES_INTRO_OFFSET}px)`, opacity: 0 },
+          { transform: 'translateY(0px)', opacity: 1 },
+        ],
+        { duration: INTRO_ANIM_MS, easing: EASE_OUT_CUBIC, fill: 'both' },
+      ),
+    );
+    const info = { animations: anims, finished: false };
+    introRef.current = info;
+    let done = 0;
+    for (const anim of anims) {
+      anim.finished
+        .then(() => {
+          done += 1;
+          if (done >= anims.length && introRef.current === info) finishIntro();
+        })
+        .catch(() => {});
+    }
+    // Страховка: даже если onTransitionEnd/WAAPI finished не сработает,
+    // интро-анимация гарантированно завершится и разблокирует доску.
+    if (introTimerRef.current !== null) window.clearTimeout(introTimerRef.current);
+    introTimerRef.current = window.setTimeout(() => {
+      introTimerRef.current = null;
+      if (introRef.current === info) finishIntro();
+    }, INTRO_ANIM_MS + 50);
+    // Сразу показываем актуальную позицию на только что смонтированной доске.
+    // Если BoardCanvas ещё не смонтирован (BoardArea меряет размеры),
+    // applyBoardRefresh сохранит отложенную синхронизацию.
+    applyBoardRefresh(false);
+    applyMoveBadge();
+    applyArrows();
+    return () => {
+      const current = introRef.current;
+      if (current === info) introRef.current = null;
+      clearIntroTimers();
+      for (const anim of info.animations) {
+        try {
+          anim.cancel();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [intro?.nonce]);
+
+  // ======================================================================
+  // Стабильные колбэки для мемоизированных доски и списка ходов
+  // ======================================================================
+  const boardMoveRequestedRef = useRef(handleBoardMoveRequested);
+  boardMoveRequestedRef.current = handleBoardMoveRequested;
+  const onBoardMoveRequested = useCallback(
+    (move: { from: string; to: string; promotion?: string }) => boardMoveRequestedRef.current(move),
+    [],
+  );
+  const boardAnimationFinishedRef = useRef(handleBoardAnimationFinished);
+  boardAnimationFinishedRef.current = handleBoardAnimationFinished;
+  const onBoardAnimationFinished = useCallback(() => boardAnimationFinishedRef.current(), []);
+  const plySelectedRef = useRef(onPlySelected);
+  plySelectedRef.current = onPlySelected;
+  const onMovesSelectPly = useCallback((ply: number) => plySelectedRef.current(ply), []);
+
+  // ======================================================================
+  // Рендер
+  // ======================================================================
+  if (!ready) {
+    return <div className="app-root" ref={rootRef} />;
+  }
+
+  const s = settingsRef.current;
+  const settingsSide: SideValue = s.humanColor;
+  const pill = enginePill();
+  const showHints = hintsVisible();
+  const evalVisible = showHints;
+  const evalResult = computeCurrentResult();
+  const linesView = computeLinesView();
+  const classView = computeClassView();
+  const bars = computePlayerBars();
+  const banner = phase === 'game' ? computeBanner() : null;
+  const play = playRef.current;
+  const review = reviewRef.current;
+
+  // Карточка матча (стартовый экран / интро-оверлей / сайдбар).
+  const playCardCommon = {
+    elo: s.elo,
+    side: settingsSide,
+    onEloChange: onEloChanged,
+    onSideChange: onSideChanged,
+    onNewGame: newPlayGame,
+    onUndo: onUndo,
+    onResign: onResign,
+    onReview: convertPlayToReview,
+  };
+
+  const playCardSidebarProps = {
+    ...playCardCommon,
+    showActions: true,
+    undoEnabled: mode === 'play' && !!play.records.length && !undoAnimatingRef.current,
+    secondaryMode: play.over ? ('review' as const) : ('resign' as const),
+    secondaryEnabled: play.over ? !!play.records.length : !play.engineError,
+  };
+
+  const playCardIntroProps = {
+    ...playCardCommon,
+    showActions: true,
+    undoEnabled: false,
+    secondaryMode: 'resign' as const,
+    secondaryEnabled: false,
+  };
+
+  const playCardStartProps = {
+    ...playCardCommon,
+    showActions: false,
+    undoEnabled: false,
+    secondaryMode: 'resign' as const,
+    secondaryEnabled: false,
+  };
+
+  const movesRecords = mode === 'play' ? play.records : review.records;
+  const movesCurrent =
+    mode === 'play' ? play.records.length : review.loaded ? review.index : 0;
+  const movesInteractive = mode === 'review' ? review.loaded : false;
+  const movesEmpty =
+    mode === 'play'
+      ? 'Ходов пока нет.\nСделайте первый ход — партия начнётся с классической позиции.'
+      : !review.loaded
+        ? 'Ходов пока нет.\nЗагрузите PGN, чтобы увидеть партию и её разбор.'
+        : 'Ходов пока нет.';
+  const movesFilter = mode === 'review' && review.loaded ? reviewFilterRef.current : null;
+  const movesRev = movesVersionRef.current;
+
+  const navLoaded = review.loaded;
+  const navIdx = navLoaded ? review.index : 0;
+  const navTotal = navLoaded ? review.records.length : 0;
+
+  return (
+    <div className="app-root" ref={rootRef}>
+      <div className="app-content">
+        <Header
+          mode={mode}
+          onModeChange={setMode}
+          engineText={pill.text}
+          engineColor={pill.color}
+          engineTip={pill.tip}
+          sidebarVisible={sidebarVisible}
+          showSidebarButton={phase !== 'start'}
+          onFlip={flipBoard}
+          onToggleSidebar={toggleSidebar}
+          onOpenSettings={openSettings}
+        />
+
+        {phase !== 'start' && (
+          <div className="app-body">
+            <div className="left-col" ref={leftPanelRef}>
+              <div className="player-slot">
+                <PlayerBar
+                  color={bars.top.color}
+                  name={bars.top.name}
+                  subtitle={bars.top.subtitle}
+                  status={bars.top.status}
+                  statusKind={bars.top.statusKind}
+                  material={bars.top.material}
+                  style={{
+                    left: boardGeom.left,
+                    width: boardGeom.size,
+                    visibility: boardGeom.size ? 'visible' : 'hidden',
+                  }}
+                />
+              </div>
+
+              <BoardArea
+                boardRef={boardRef}
+                initialTheme={s.boardTheme}
+                initialPieceStyle={normalize_piece_style(s.pieceStyle)}
+                evalVisible={evalVisible}
+                evalResult={evalResult}
+                banner={banner}
+                onBannerPrimary={onBannerPrimary}
+                onBannerSecondary={onBannerSecondary}
+                onMoveRequested={onBoardMoveRequested}
+                onAnimationFinished={onBoardAnimationFinished}
+                onGeometry={handleGeometry}
+              />
+
+              <div className="player-slot">
+                <PlayerBar
+                  color={bars.bottom.color}
+                  name={bars.bottom.name}
+                  subtitle={bars.bottom.subtitle}
+                  status={bars.bottom.status}
+                  statusKind={bars.bottom.statusKind}
+                  material={bars.bottom.material}
+                  style={{
+                    left: boardGeom.left,
+                    width: boardGeom.size,
+                    visibility: boardGeom.size ? 'visible' : 'hidden',
+                  }}
+                />
+              </div>
+
+              {mode === 'review' && (
+                <div className="card nav-bar">
+                  <div className="nav-label">
+                    {navLoaded ? `Ход ${navIdx} из ${navTotal}` : 'Партия не загружена'}
+                  </div>
+                  <button
+                    type="button"
+                    className="nav-btn"
+                    title="В начало (Home)"
+                    disabled={!(navLoaded && navIdx > 0)}
+                    onClick={() => onNavClicked('first')}
+                  >
+                    ⏮
+                  </button>
+                  <button
+                    type="button"
+                    className="nav-btn"
+                    title="Предыдущий ход (←)"
+                    disabled={!(navLoaded && navIdx > 0)}
+                    onClick={() => onNavClicked('prev')}
+                  >
+                    ◀
+                  </button>
+                  <button
+                    type="button"
+                    className="nav-btn"
+                    title="Следующий ход (→)"
+                    disabled={!(navLoaded && navIdx < navTotal)}
+                    onClick={() => onNavClicked('next')}
+                  >
+                    ▶
+                  </button>
+                  <button
+                    type="button"
+                    className="nav-btn"
+                    title="В конец (End)"
+                    disabled={!(navLoaded && navIdx < navTotal)}
+                    onClick={() => onNavClicked('last')}
+                  >
+                    ⏭
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div
+              className={`sidebar-clip${sidebarVisible ? '' : ' hidden'}`}
+              ref={sidebarRef}
+            >
+              <div className="sidebar-content">
+                <div className="sidebar-scroll">
+                  <div className="sidebar-inner">
+                    {mode === 'play' && (
+                      <div
+                        ref={playCardSlotRef}
+                        style={{ visibility: intro ? 'hidden' : 'visible' }}
+                      >
+                        <PlayControlCard {...playCardSidebarProps} />
+                      </div>
+                    )}
+                    {mode === 'review' && (
+                      <ReviewControlCard
+                        review={review}
+                        filter={reviewFilterRef.current}
+                        onFilterChange={(key) => {
+                          reviewFilterRef.current = key && (CATEGORY_ORDER as string[]).includes(key) ? key : null;
+                          rerender();
+                        }}
+                        onLoadPgn={() => setPgnOpen(true)}
+                        onAnalyze={onAnalyzeClicked}
+                      />
+                    )}
+                    {showHints && classView && <ClassificationCard view={classView} />}
+                    {showHints && linesView && <LinesCard view={linesView} />}
+                    <div className="moves-host" ref={movesHostRef}>
+                      <MovesCard
+                        records={movesRecords}
+                        revision={movesRev}
+                        currentIndex={movesCurrent}
+                        interactive={movesInteractive}
+                        emptyText={movesEmpty}
+                        marksVisible={showHints}
+                        filter={movesFilter}
+                        onSelectPly={onMovesSelectPly}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {phase === 'start' && (
+        <div className="start-overlay">
+          <div className="start-card-wrap" ref={startCardRef}>
+            <PlayControlCard {...playCardStartProps} />
+          </div>
+        </div>
+      )}
+
+      {intro && (
+        <div
+          className="intro-card"
+          ref={overlayCardRef}
+          style={{
+            left: intro.startRect.left,
+            top: intro.startRect.top,
+            width: intro.startRect.width,
+            height: intro.startRect.height,
+          }}
+        >
+          <PlayControlCard {...playCardIntroProps} />
+        </div>
+      )}
+
+      {settingsOpen && (
+        <SettingsDialog
+          settings={{ ...settingsRef.current }}
+          onPreviewTheme={previewTheme}
+          onPreviewPiece={previewPiece}
+          onCancel={cancelSettings}
+          onSave={saveSettingsFromDialog}
+        />
+      )}
+
+      {pgnOpen && (
+        <PgnDialog
+          initialText={lastPgnTextRef.current}
+          onCancel={() => setPgnOpen(false)}
+          onLoad={(parsed, raw) => {
+            lastPgnTextRef.current = raw;
+            setPgnOpen(false);
+            applyParsedGame(parsed, raw);
+          }}
+        />
+      )}
+
+      <Toast
+        toast={toast}
+        onDone={(id) => {
+          setToast((prev) => (prev && prev.id === id ? null : prev));
+        }}
+      />
+    </div>
+  );
+}

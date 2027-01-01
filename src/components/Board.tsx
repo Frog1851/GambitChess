@@ -1,0 +1,2000 @@
+// Интерактивная шахматная доска на canvas (порт board.py: BoardWidget).
+import {
+  memo,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from 'react';
+import { Chess, type Move } from 'chess.js';
+import type { AnimPart, AnimStage } from '../lib/session';
+import type { Arrow, Color } from '../types';
+import { START_FEN } from '../types';
+import { CATEGORIES } from '../lib/analysis';
+import {
+  ACCENT,
+  ARROW_BEST,
+  ARROW_SECOND,
+  MUTED,
+  TEXT,
+  get_board_theme,
+  luminance,
+  rgba,
+} from '../lib/theme';
+import {
+  badgeUrl,
+  boardTextureUrl,
+  ensureImage,
+  getPieceCanvas,
+  preloadPieces,
+} from '../lib/pieces';
+import { PieceImg } from './PieceImg';
+
+export interface BoardHandle {
+  setBoard: (
+    fen: string,
+    lastMove: [string, string] | null,
+    interactive: boolean,
+    orientation: Color,
+    overlayTitle?: string,
+    overlaySubtitle?: string,
+    animate?: boolean,
+    setupAnimation?: boolean,
+  ) => void;
+  animateUndo: (
+    fen: string,
+    lastMove: [string, string] | null,
+    stages: AnimStage[],
+    orientation?: Color,
+    durationMs?: number,
+  ) => void;
+  setMoveBadge: (square: string | null, key: string | null) => void;
+  setArrows: (arrows: Arrow[]) => void;
+  clearUserMarks: () => void;
+  cancelAnimation: () => void;
+  setTheme: (id: string) => void;
+  setPieceStyle: (id: string) => void;
+}
+
+interface Props {
+  handleRef: RefObject<BoardHandle | null>;
+  style?: CSSProperties;
+  initialTheme?: string;
+  initialPieceStyle?: string;
+  onMoveRequested: (move: { from: string; to: string; promotion?: string }) => void;
+  onAnimationFinished: () => void;
+}
+
+const FILES = 'abcdefgh';
+const USER_ARROW_RGB = [255, 165, 0] as const;
+const USER_HIGHLIGHT = [255, 86, 56, 118] as const;
+const ANIMATION_MS = 180;
+const UNDO_ANIMATION_MS = 200;
+const SETUP_SLIDE_MS = 280;
+const SETUP_FADE_MS = 220;
+
+const PROMO_PIECES: { piece: string; name: string }[] = [
+  { piece: 'q', name: 'Ферзь' },
+  { piece: 'r', name: 'Ладья' },
+  { piece: 'b', name: 'Слон' },
+  { piece: 'n', name: 'Конь' },
+];
+
+function sqFile(sq: string): number {
+  return sq.charCodeAt(0) - 97;
+}
+function sqRank(sq: string): number {
+  return sq.charCodeAt(1) - 49;
+}
+function isLightSquare(sq: string): boolean {
+  return (sqFile(sq) + sqRank(sq)) % 2 === 1;
+}
+
+interface Pt {
+  x: number;
+  y: number;
+}
+interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface SetupSlide {
+  from: string;
+  to: string;
+  fromUnit: Pt;
+  toUnit: Pt;
+  symbol: string;
+}
+
+interface SetupFade {
+  square: string;
+  symbol: string;
+}
+
+interface AnimState {
+  parts: AnimPart[];
+  setupSlides: SetupSlide[];
+  setupFades: SetupFade[];
+  hidden: Set<string>;
+  queue: AnimStage[];
+  duration: number;
+  fadeDuration: number;
+  startTime: number;
+  progress: number;
+  fadeProgress: number;
+  raf: number;
+  lockInput: boolean;
+}
+
+interface BState {
+  fen: string;
+  board: Chess;
+  orientation: Color;
+  interactive: boolean;
+  lastMove: [string, string] | null;
+  arrows: Arrow[];
+  selected: string | null;
+  targets: Map<string, Move[]>;
+  moveBadge: { square: string; key: string } | null;
+  themeId: string;
+  pieceStyle: string;
+  anim: AnimState;
+  userHighlights: Set<string>;
+  userArrows: [string, string][];
+  rmbStart: string | null;
+  rmbDragActive: boolean;
+  rmbDragStart: Pt;
+  rmbHover: string | null;
+  pressed: string | null;
+  dragActive: boolean;
+  dragStart: Pt;
+  dragPos: Pt;
+  dragOffset: Pt;
+  overlayTitle: string;
+  overlaySubtitle: string;
+  hover: string | null;
+  size: number;
+}
+
+function emptyAnim(): AnimState {
+  return {
+    parts: [],
+    setupSlides: [],
+    setupFades: [],
+    hidden: new Set(),
+    queue: [],
+    duration: ANIMATION_MS,
+    fadeDuration: 0,
+    startTime: 0,
+    progress: 1,
+    fadeProgress: 1,
+    raf: 0,
+    lockInput: false,
+  };
+}
+
+/** Центр клетки в долях стороны доски (0..1) с учётом ориентации. */
+function unitSquareCenter(sq: string, orientation: Color): Pt {
+  const file = sqFile(sq);
+  const rank = sqRank(sq);
+  const col = orientation === 'w' ? file : 7 - file;
+  const row = orientation === 'w' ? 7 - rank : rank;
+  return { x: (col + 0.5) / 8, y: (row + 0.5) / 8 };
+}
+
+function squareDistance(a: string, b: string): number {
+  return Math.abs(sqFile(a) - sqFile(b)) + Math.abs(sqRank(a) - sqRank(b));
+}
+
+function isWhitePiece(piece: string): boolean {
+  return piece === piece.toUpperCase();
+}
+
+/**
+ * Строит анимацию расстановки фигур из oldFen в newFen (стартовая позиция):
+ * - фигуры на своих стартовых клетках остаются на месте;
+ * - остальные скользят из текущих клеток на ближайшие свободные стартовые;
+ * - отсутствующие (съеденные) фигуры проявляются на стартовых клетках.
+ */
+function buildSetupAnimation(
+  oldFen: string,
+  newFen: string,
+  oldOrientation: Color,
+  newOrientation: Color,
+): { slides: SetupSlide[]; fades: SetupFade[] } {
+  const oldMap = fenPieces(oldFen);
+  const newMap = fenPieces(newFen);
+  const fixed = new Set<string>();
+  for (const sq of Object.keys(newMap)) {
+    if (oldMap[sq] === newMap[sq]) fixed.add(sq);
+  }
+  const oldSquares = Object.keys(oldMap).filter((sq) => !fixed.has(sq));
+  const targetSquares = Object.keys(newMap).filter((sq) => !fixed.has(sq));
+  const usedOld = new Set<string>();
+  const usedTarget = new Set<string>();
+  const slides: SetupSlide[] = [];
+  const addSlide = (from: string, to: string) => {
+    usedOld.add(from);
+    usedTarget.add(to);
+    slides.push({
+      from,
+      to,
+      fromUnit: unitSquareCenter(from, oldOrientation),
+      toUnit: unitSquareCenter(to, newOrientation),
+      symbol: newMap[to],
+    });
+  };
+
+  // 1. Сначала сопоставляем фигуры того же типа/цвета (ближайшие пары).
+  const exactPairs: { from: string; to: string; dist: number }[] = [];
+  for (const from of oldSquares) {
+    for (const to of targetSquares) {
+      if (oldMap[from] !== newMap[to]) continue;
+      exactPairs.push({ from, to, dist: squareDistance(from, to) });
+    }
+  }
+  exactPairs.sort(
+    (a, b) =>
+      a.dist - b.dist ||
+      (a.from < b.from ? -1 : a.from > b.from ? 1 : 0) ||
+      (a.to < b.to ? -1 : a.to > b.to ? 1 : 0),
+  );
+  for (const pair of exactPairs) {
+    if (usedOld.has(pair.from) || usedTarget.has(pair.to)) continue;
+    addSlide(pair.from, pair.to);
+  }
+
+  // 2. Оставшиеся фигуры (например, превращённые) — на оставшиеся стартовые клетки своего цвета.
+  const restPairs: { from: string; to: string; dist: number }[] = [];
+  for (const from of oldSquares) {
+    if (usedOld.has(from)) continue;
+    const white = isWhitePiece(oldMap[from]);
+    for (const to of targetSquares) {
+      if (usedTarget.has(to)) continue;
+      if (isWhitePiece(newMap[to]) !== white) continue;
+      restPairs.push({ from, to, dist: squareDistance(from, to) });
+    }
+  }
+  restPairs.sort(
+    (a, b) =>
+      a.dist - b.dist ||
+      (a.from < b.from ? -1 : a.from > b.from ? 1 : 0) ||
+      (a.to < b.to ? -1 : a.to > b.to ? 1 : 0),
+  );
+  for (const pair of restPairs) {
+    if (usedOld.has(pair.from) || usedTarget.has(pair.to)) continue;
+    addSlide(pair.from, pair.to);
+  }
+
+  // 3. Незанятые стартовые клетки — съеденные/отсутствующие фигуры (fade-in).
+  const fades: SetupFade[] = [];
+  for (const sq of targetSquares) {
+    if (usedTarget.has(sq)) continue;
+    fades.push({ square: sq, symbol: newMap[sq] });
+  }
+  return { slides, fades };
+}
+
+function squareRect(S: BState, sq: string): Rect {
+  const s = S.size / 8;
+  const file = sqFile(sq);
+  const rank = sqRank(sq);
+  const col = S.orientation === 'w' ? file : 7 - file;
+  const row = S.orientation === 'w' ? 7 - rank : rank;
+  return { x: col * s, y: row * s, w: s, h: s };
+}
+
+function squareCenter(S: BState, sq: string): Pt {
+  const r = squareRect(S, sq);
+  return { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+}
+
+function squareAt(S: BState, x: number, y: number): string | null {
+  const side = S.size;
+  if (side <= 0) return null;
+  const s = side / 8;
+  if (x < 0 || y < 0 || x >= side || y >= side) return null;
+  const col = Math.max(0, Math.min(7, Math.floor(x / s)));
+  const row = Math.max(0, Math.min(7, Math.floor(y / s)));
+  const file = S.orientation === 'w' ? col : 7 - col;
+  const rank = S.orientation === 'w' ? 7 - row : row;
+  return `${FILES[file]}${rank + 1}`;
+}
+
+function fenPieces(fen: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const ranks = (fen || '').split(' ')[0].split('/');
+  for (let row = 0; row < Math.min(8, ranks.length); row++) {
+    let file = 0;
+    for (const ch of ranks[row]) {
+      if (ch >= '1' && ch <= '8') file += ch.charCodeAt(0) - 48;
+      else {
+        if (file < 8) out[`${FILES[file]}${8 - row}`] = ch;
+        file++;
+      }
+    }
+  }
+  return out;
+}
+
+function pieceMoveCompatible(oldPiece: string, newPiece: string): boolean {
+  const oldWhite = oldPiece === oldPiece.toUpperCase();
+  const newWhite = newPiece === newPiece.toUpperCase();
+  if (oldWhite !== newWhite) return false;
+  const oldType = oldPiece.toLowerCase();
+  const newType = newPiece.toLowerCase();
+  if (oldType === newType) return true;
+  const promo = ['q', 'r', 'b', 'n'];
+  if (oldType === 'p' && promo.includes(newType)) return true;
+  if (newType === 'p' && promo.includes(oldType)) return true;
+  return false;
+}
+
+/** Определяет, какая фигура (или фигуры при рокировке) переместилась между FEN. */
+function detectMoveParts(
+  oldFen: string,
+  newFen: string,
+  lastMove: [string, string] | null,
+): AnimPart[] {
+  const oldMap = fenPieces(oldFen);
+  const newMap = fenPieces(newFen);
+  const removed = Object.keys(oldMap).filter((sq) => newMap[sq] !== oldMap[sq]);
+  const added = Object.keys(newMap).filter((sq) => oldMap[sq] !== newMap[sq]);
+  if (!removed.length || !added.length || removed.length > 2 || added.length > 2) return [];
+
+  interface Pair {
+    pref: number;
+    dist: number;
+    r: string;
+    a: string;
+  }
+  const pairs: Pair[] = [];
+  for (const r of removed) {
+    const oldPiece = oldMap[r];
+    for (const a of added) {
+      if (r === a) continue;
+      const newPiece = newMap[a];
+      if (!pieceMoveCompatible(oldPiece, newPiece)) continue;
+      const oldType = oldPiece.toLowerCase();
+      const newType = newPiece.toLowerCase();
+      if (oldType !== newType) {
+        const oldWhite = oldPiece === oldPiece.toUpperCase();
+        const promoRank = oldWhite ? 8 : 1;
+        if (oldType === 'p' && sqRank(a) + 1 !== promoRank) continue;
+        if (newType === 'p' && sqRank(r) + 1 !== promoRank) continue;
+      }
+      const dist = Math.max(Math.abs(sqFile(r) - sqFile(a)), Math.abs(sqRank(r) - sqRank(a)));
+      const pref = lastMove && r === lastMove[0] && a === lastMove[1] ? 0 : 1;
+      pairs.push({ pref, dist, r, a });
+    }
+  }
+  if (!pairs.length) return [];
+  pairs.sort((p, q) => p.pref - q.pref || p.dist - q.dist || (p.r < q.r ? -1 : p.r > q.r ? 1 : 0) || (p.a < q.a ? -1 : p.a > q.a ? 1 : 0));
+  const usedFrom = new Set<string>();
+  const usedTo = new Set<string>();
+  const parts: AnimPart[] = [];
+  for (const { r, a } of pairs) {
+    if (usedFrom.has(r) || usedTo.has(a)) continue;
+    usedFrom.add(r);
+    usedTo.add(a);
+    parts.push({ from: r, to: a, symbol: newMap[a] });
+  }
+  return parts;
+}
+
+function buildArrowPoints(
+  S: BState,
+  frm: string,
+  to: string,
+  s: number,
+  shaftHalf: number,
+  headHalf: number,
+  headLen: number,
+  startInset = 0.24,
+  tipInset = 0.15,
+): Pt[] | null {
+  const a = squareCenter(S, frm);
+  const b = squareCenter(S, to);
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const length = Math.hypot(dx, dy);
+  if (length < s * 0.5) return null;
+  const df = Math.abs(sqFile(to) - sqFile(frm));
+  const dr = Math.abs(sqRank(to) - sqRank(frm));
+  const isKnight = (df === 1 && dr === 2) || (df === 2 && dr === 1);
+  const h = shaftHalf;
+  const points: Pt[] = [];
+  let capUx = 0;
+  let capUy = 0;
+  let capNx = 0;
+  let capNy = 0;
+  let start: Pt;
+
+  if (isKnight) {
+    let u1x: number, u1y: number, u2x: number, u2y: number;
+    let elbow: Pt;
+    if (Math.abs(dx) >= Math.abs(dy)) {
+      u1x = dx >= 0 ? 1 : -1;
+      u1y = 0;
+      u2x = 0;
+      u2y = dy >= 0 ? 1 : -1;
+      elbow = { x: b.x, y: a.y };
+    } else {
+      u1x = 0;
+      u1y = dy >= 0 ? 1 : -1;
+      u2x = dx >= 0 ? 1 : -1;
+      u2y = 0;
+      elbow = { x: a.x, y: b.y };
+    }
+    const n1x = -u1y;
+    const n1y = u1x;
+    const n2x = -u2y;
+    const n2y = u2x;
+    start = { x: a.x + u1x * s * startInset, y: a.y + u1y * s * startInset };
+    const tip: Pt = { x: b.x - u2x * s * tipInset, y: b.y - u2y * s * tipInset };
+    const shortLen = Math.hypot(tip.x - elbow.x, tip.y - elbow.y);
+    const hl = Math.max(1, Math.min(headLen, shortLen * 0.6));
+    const base: Pt = { x: tip.x - u2x * hl, y: tip.y - u2y * hl };
+    points.push(
+      { x: start.x + n1x * h, y: start.y + n1y * h },
+      { x: elbow.x + (n1x + n2x) * h, y: elbow.y + (n1y + n2y) * h },
+      { x: base.x + n2x * h, y: base.y + n2y * h },
+      { x: base.x + n2x * headHalf, y: base.y + n2y * headHalf },
+      tip,
+      { x: base.x - n2x * headHalf, y: base.y - n2y * headHalf },
+      { x: base.x - n2x * h, y: base.y - n2y * h },
+      { x: elbow.x - (n1x + n2x) * h, y: elbow.y - (n1y + n2y) * h },
+      { x: start.x - n1x * h, y: start.y - n1y * h },
+    );
+    capUx = u1x;
+    capUy = u1y;
+    capNx = n1x;
+    capNy = n1y;
+  } else {
+    const ux = dx / length;
+    const uy = dy / length;
+    const nx = -uy;
+    const ny = ux;
+    start = { x: a.x + ux * s * startInset, y: a.y + uy * s * startInset };
+    const tip: Pt = { x: b.x - ux * s * tipInset, y: b.y - uy * s * tipInset };
+    const seg = Math.hypot(tip.x - start.x, tip.y - start.y);
+    if (seg < s * 0.15) return null;
+    const hl = Math.max(1, Math.min(headLen, seg * 0.55));
+    const base: Pt = { x: tip.x - ux * hl, y: tip.y - uy * hl };
+    points.push(
+      { x: start.x + nx * h, y: start.y + ny * h },
+      { x: base.x + nx * h, y: base.y + ny * h },
+      { x: base.x + nx * headHalf, y: base.y + ny * headHalf },
+      tip,
+      { x: base.x - nx * headHalf, y: base.y - ny * headHalf },
+      { x: base.x - nx * h, y: base.y - ny * h },
+      { x: start.x - nx * h, y: start.y - ny * h },
+    );
+    capUx = ux;
+    capUy = uy;
+    capNx = nx;
+    capNy = ny;
+  }
+
+  // Закруглённый хвост стрелки в составе того же контура.
+  const steps = 8;
+  for (let i = 1; i < steps; i++) {
+    const t = (Math.PI * i) / steps;
+    const c = Math.cos(t);
+    const sn = Math.sin(t);
+    points.push({
+      x: start.x - capNx * h * c - capUx * h * sn,
+      y: start.y - capNy * h * c - capUy * h * sn,
+    });
+  }
+  return points;
+}
+
+function makePath(points: Pt[]): Path2D {
+  const path = new Path2D();
+  if (!points.length) return path;
+  path.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i < points.length; i++) path.lineTo(points[i].x, points[i].y);
+  path.closePath();
+  return path;
+}
+
+function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let line = '';
+  for (const word of words) {
+    const test = line ? `${line} ${word}` : word;
+    if (ctx.measureText(test).width <= maxWidth || !line) line = test;
+    else {
+      lines.push(line);
+      line = word;
+    }
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+interface Controller {
+  handle: BoardHandle;
+  destroy: () => void;
+}
+
+function createController(
+  canvas: HTMLCanvasElement,
+  wrap: HTMLDivElement,
+  animLayer: HTMLDivElement,
+  callbacksRef: RefObject<{
+    onMoveRequested: (move: { from: string; to: string; promotion?: string }) => void;
+    onAnimationFinished: () => void;
+  }>,
+  setPromo: (p: { left: number; top: number; moves: Move[] } | null) => void,
+  initialTheme: string,
+  initialPieceStyle: string,
+): Controller {
+  const S: BState = {
+    fen: START_FEN,
+    board: new Chess(),
+    orientation: 'w',
+    interactive: false,
+    lastMove: null,
+    arrows: [],
+    selected: null,
+    targets: new Map(),
+    moveBadge: null,
+    themeId: get_board_theme(initialTheme).id,
+    pieceStyle: initialPieceStyle,
+    anim: emptyAnim(),
+    userHighlights: new Set(),
+    userArrows: [],
+    rmbStart: null,
+    rmbDragActive: false,
+    rmbDragStart: { x: 0, y: 0 },
+    rmbHover: null,
+    pressed: null,
+    dragActive: false,
+    dragStart: { x: 0, y: 0 },
+    dragPos: { x: 0, y: 0 },
+    dragOffset: { x: 0, y: 0 },
+    overlayTitle: '',
+    overlaySubtitle: '',
+    hover: null,
+    size: 0,
+  };
+
+  let drawRaf = 0;
+  let destroyed = false;
+
+  // Кэш статических слоёв доски (клетки/текстура и координаты) и спрайтов теней.
+  let staticLayer: HTMLCanvasElement | null = null;
+  let staticLayerKey = '';
+  let coordLayer: HTMLCanvasElement | null = null;
+  let coordLayerKey = '';
+  const shadowSprites = new Map<string, HTMLCanvasElement>();
+
+  // DOM-слой для анимируемых фигур: позиционируется только через GPU-transform.
+  const animNodes: HTMLCanvasElement[] = [];
+  let animOverlayActive = false;
+
+  const requestDraw = () => {
+    if (destroyed || drawRaf) return;
+    drawRaf = requestAnimationFrame(() => {
+      drawRaf = 0;
+      draw();
+    });
+  };
+
+  // ---- Анимация ----------------------------------------------------------
+  const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
+
+  const stopAnimRaf = () => {
+    if (S.anim.raf) cancelAnimationFrame(S.anim.raf);
+    S.anim.raf = 0;
+  };
+
+  const clearAnimOverlay = () => {
+    for (const node of animNodes) node.remove();
+    animNodes.length = 0;
+    animOverlayActive = false;
+  };
+
+  const updateAnimOverlay = () => {
+    if (!animOverlayActive) return;
+    const side = S.size;
+    const s = side / 8;
+    const size = Math.max(8, Math.round(s * 1.04));
+    const t = Math.max(0, Math.min(1, S.anim.progress));
+    const parts = S.anim.parts;
+    for (let i = 0; i < parts.length && i < animNodes.length; i++) {
+      const part = parts[i];
+      const start = squareCenter(S, part.from);
+      const end = squareCenter(S, part.to);
+      const cx = start.x + (end.x - start.x) * t;
+      const cy = start.y + (end.y - start.y) * t;
+      animNodes[i].style.transform = `translate3d(${cx - size / 2}px, ${cy - size / 2}px, 0)`;
+    }
+  };
+
+  const syncAnimOverlay = () => {
+    clearAnimOverlay();
+    const parts = S.anim.parts;
+    if (!parts.length || S.anim.setupSlides.length || S.anim.setupFades.length || S.size <= 2) return;
+    const s = S.size / 8;
+    const dpr = window.devicePixelRatio || 1;
+    const size = Math.max(8, Math.round(s * 1.04));
+    const created: HTMLCanvasElement[] = [];
+    let ok = true;
+    for (const part of parts) {
+      const piece = getPieceCanvas(part.symbol, size, dpr, S.pieceStyle, requestDraw);
+      if (!piece) {
+        ok = false;
+        break;
+      }
+      const node = document.createElement('canvas');
+      node.className = 'board-anim-piece';
+      node.width = piece.width;
+      node.height = piece.height;
+      node.style.width = `${size}px`;
+      node.style.height = `${size}px`;
+      const nctx = node.getContext('2d');
+      if (!nctx) {
+        ok = false;
+        break;
+      }
+      nctx.imageSmoothingEnabled = true;
+      nctx.imageSmoothingQuality = 'high';
+      nctx.drawImage(piece, 0, 0);
+      animLayer.appendChild(node);
+      created.push(node);
+    }
+    if (!ok) {
+      for (const node of created) node.remove();
+      return;
+    }
+    for (const node of created) animNodes.push(node);
+    animOverlayActive = true;
+    updateAnimOverlay();
+  };
+
+  const animTick = () => {
+    const anim = S.anim;
+    const elapsed = performance.now() - anim.startTime;
+    const t = anim.duration <= 0 ? 1 : Math.min(1, elapsed / anim.duration);
+    const ft = anim.fadeDuration <= 0 ? 1 : Math.min(1, elapsed / anim.fadeDuration);
+    anim.progress = easeOutCubic(t);
+    anim.fadeProgress = easeOutCubic(ft);
+    // Анимируемые фигуры двигаются на GPU через transform, канвас не перерисовываем.
+    if (animOverlayActive) updateAnimOverlay();
+    else draw();
+    if (t < 1) {
+      anim.raf = requestAnimationFrame(animTick);
+    } else {
+      anim.raf = 0;
+      onAnimationFinished();
+    }
+  };
+
+  const launchAnim = () => {
+    stopAnimRaf();
+    S.anim.startTime = performance.now();
+    S.anim.progress = 0;
+    syncAnimOverlay();
+    // Один раз рисуем канвас без движущейся фигуры (конечная клетка скрыта).
+    draw();
+    S.anim.raf = requestAnimationFrame(animTick);
+  };
+
+  const onAnimationFinished = () => {
+    const anim = S.anim;
+    if (anim.queue.length) {
+      const next = anim.queue.shift()!;
+      anim.parts = next.parts;
+      anim.hidden = new Set(next.hidden);
+      launchAnim();
+      return;
+    }
+    const duration = anim.duration;
+    const fadeDuration = anim.fadeDuration;
+    S.anim = emptyAnim();
+    S.anim.duration = duration;
+    S.anim.fadeDuration = fadeDuration;
+    // Полностью удаляем временные DOM-узлы анимации (включая взятые фигуры).
+    clearAnimOverlay();
+    draw();
+    callbacksRef.current?.onAnimationFinished();
+  };
+
+  const startAnimation = (
+    parts: AnimPart[],
+    hidden?: Set<string>,
+    queue?: AnimStage[],
+    durationMs = ANIMATION_MS,
+  ) => {
+    stopAnimRaf();
+    S.anim = {
+      parts: parts.map((p) => ({ ...p })),
+      setupSlides: [],
+      setupFades: [],
+      hidden: new Set(hidden || []),
+      queue: (queue || []).map((s) => ({ parts: s.parts.map((p) => ({ ...p })), hidden: new Set(s.hidden) })),
+      duration: Math.max(1, Math.round(durationMs)),
+      fadeDuration: 0,
+      startTime: 0,
+      progress: 0,
+      fadeProgress: 1,
+      raf: 0,
+      lockInput: false,
+    };
+    launchAnim();
+  };
+
+  const startSetupAnimation = (
+    slides: SetupSlide[],
+    fades: SetupFade[],
+    durationMs = SETUP_SLIDE_MS,
+    fadeMs = SETUP_FADE_MS,
+  ) => {
+    stopAnimRaf();
+    S.anim = {
+      parts: [],
+      setupSlides: slides.map((p) => ({ ...p })),
+      setupFades: fades.map((p) => ({ ...p })),
+      hidden: new Set(fades.map((p) => p.square)),
+      queue: [],
+      duration: Math.max(1, Math.round(durationMs)),
+      fadeDuration: Math.max(1, Math.round(fadeMs)),
+      startTime: 0,
+      progress: 0,
+      fadeProgress: 0,
+      raf: 0,
+      lockInput: true,
+    };
+    launchAnim();
+  };
+
+  const stopAnimation = () => {
+    const changed =
+      S.anim.parts.length > 0 ||
+      S.anim.setupSlides.length > 0 ||
+      S.anim.setupFades.length > 0 ||
+      S.anim.hidden.size > 0 ||
+      S.anim.queue.length > 0 ||
+      S.anim.progress !== 1 ||
+      S.anim.lockInput;
+    stopAnimRaf();
+    clearAnimOverlay();
+    S.anim = emptyAnim();
+    if (changed) requestDraw();
+  };
+
+  const inputLocked = () => S.anim.lockInput;
+
+  // ---- Выделение ---------------------------------------------------------
+  const clearSelection = () => {
+    S.selected = null;
+    S.targets = new Map();
+    S.pressed = null;
+    S.dragActive = false;
+  };
+
+  const selectSquare = (sq: string) => {
+    S.selected = sq;
+    S.targets = new Map();
+    S.pressed = null;
+    S.dragActive = false;
+    try {
+      const moves = S.board.moves({ square: sq as never, verbose: true }) as Move[];
+      for (const move of moves) {
+        const list = S.targets.get(move.to) || [];
+        list.push(move);
+        S.targets.set(move.to, list);
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const ownPieceAt = (sq: string | null): boolean => {
+    if (!sq) return false;
+    const piece = fenPieces(S.fen)[sq];
+    if (!piece) return false;
+    const white = piece === piece.toUpperCase();
+    return (S.board.turn() === 'w') === white;
+  };
+
+  // Проверка открытого окна превращения пешки (замыкание компонента).
+  let promoChecker: () => boolean = () => false;
+  const setPromoChecker = (fn: () => boolean) => {
+    promoChecker = fn;
+  };
+
+  const updateCursor = (sq: string | null) => {
+    let cursor = 'default';
+    if (S.interactive && !S.overlayTitle && !promoChecker() && !inputLocked()) {
+      if (S.selected !== null && sq !== null && S.targets.has(sq)) cursor = 'pointer';
+      else if (ownPieceAt(sq) || (sq !== null && sq === S.selected)) cursor = 'grab';
+    }
+    if (S.dragActive) cursor = 'grabbing';
+    canvas.style.cursor = cursor;
+  };
+
+  const clearUserMarks = () => {
+    if (S.userHighlights.size || S.userArrows.length || S.rmbStart !== null) {
+      S.userHighlights.clear();
+      S.userArrows = [];
+      S.rmbStart = null;
+      S.rmbDragActive = false;
+      S.rmbHover = null;
+      requestDraw();
+    }
+  };
+
+  const toggleUserHighlight = (sq: string) => {
+    if (S.userHighlights.has(sq)) S.userHighlights.delete(sq);
+    else S.userHighlights.add(sq);
+    requestDraw();
+  };
+
+  const toggleUserArrow = (from: string, to: string) => {
+    if (from === to) return;
+    const index = S.userArrows.findIndex(([f, t]) => f === from && t === to);
+    if (index >= 0) S.userArrows.splice(index, 1);
+    else S.userArrows.push([from, to]);
+    requestDraw();
+  };
+
+  const executeMoves = (moves: Move[]) => {
+    if (!moves.length) return;
+    clearSelection();
+    draw();
+    if (moves.length === 1) {
+      callbacksRef.current?.onMoveRequested({
+        from: moves[0].from,
+        to: moves[0].to,
+        ...(moves[0].promotion ? { promotion: moves[0].promotion } : {}),
+      });
+      return;
+    }
+    // Превращение пешки: всплывающее окно выбора фигуры.
+    const target = moves[0].to;
+    const center = squareCenter(S, target);
+    const popupW = 332;
+    const popupH = 132;
+    let left = Math.max(4, Math.min(S.size - popupW - 4, center.x - popupW / 2));
+    let top = center.y + 16;
+    if (top + popupH > S.size - 4) top = center.y - popupH - 16;
+    top = Math.max(4, top);
+    if (S.size < popupW + 8) left = Math.max(4, (S.size - popupW) / 2);
+    setPromo({ left, top, moves });
+  };
+
+  // ---- Указатель ---------------------------------------------------------
+  const localPos = (e: PointerEvent | MouseEvent): Pt => {
+    const rect = canvas.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  };
+
+  const onPointerDown = (e: PointerEvent) => {
+    if (promoChecker() || inputLocked()) return;
+    const pos = localPos(e);
+    if (e.button === 2) {
+      clearSelection();
+      if (S.overlayTitle) {
+        draw();
+        return;
+      }
+      const sq = squareAt(S, pos.x, pos.y);
+      S.rmbStart = sq;
+      S.rmbDragActive = false;
+      S.rmbDragStart = pos;
+      S.rmbHover = sq;
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+      draw();
+      return;
+    }
+    if (e.button !== 0) return;
+    if (S.userHighlights.size || S.userArrows.length || S.rmbStart !== null) {
+      S.userHighlights.clear();
+      S.userArrows = [];
+      S.rmbStart = null;
+      S.rmbDragActive = false;
+      S.rmbHover = null;
+      requestDraw();
+    }
+    if (!S.interactive || S.overlayTitle) return;
+    const sq = squareAt(S, pos.x, pos.y);
+    if (sq === null) {
+      clearSelection();
+      draw();
+      return;
+    }
+    if (S.selected !== null && sq !== S.selected && S.targets.has(sq)) {
+      executeMoves(S.targets.get(sq)!);
+      return;
+    }
+    if (ownPieceAt(sq)) {
+      selectSquare(sq);
+      S.pressed = sq;
+      S.dragStart = pos;
+      S.dragPos = pos;
+      const c = squareCenter(S, sq);
+      S.dragOffset = { x: c.x - pos.x, y: c.y - pos.y };
+      S.dragActive = false;
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+      updateCursor(sq);
+      draw();
+      return;
+    }
+    if (sq === S.selected) {
+      S.pressed = sq;
+      S.dragStart = pos;
+      S.dragPos = pos;
+      const c = squareCenter(S, sq);
+      S.dragOffset = { x: c.x - pos.x, y: c.y - pos.y };
+      S.dragActive = false;
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    clearSelection();
+    updateCursor(sq);
+    draw();
+  };
+
+  const onPointerMove = (e: PointerEvent) => {
+    if (inputLocked()) return;
+    const pos = localPos(e);
+    if (S.rmbStart !== null && (e.buttons & 2) !== 0) {
+      if (!S.rmbDragActive) {
+        if (Math.hypot(pos.x - S.rmbDragStart.x, pos.y - S.rmbDragStart.y) >= 10) {
+          S.rmbDragActive = true;
+        }
+      }
+      if (S.rmbDragActive) {
+        const sq = squareAt(S, pos.x, pos.y);
+        if (sq !== S.rmbHover) S.rmbHover = sq;
+        requestDraw();
+      }
+      return;
+    }
+    if (S.pressed !== null && (e.buttons & 1) !== 0) {
+      if (!S.dragActive) {
+        if (Math.hypot(pos.x - S.dragStart.x, pos.y - S.dragStart.y) >= 10) {
+          S.dragActive = true;
+          canvas.style.cursor = 'grabbing';
+        }
+      }
+      if (S.dragActive) {
+        S.dragPos = pos;
+        requestDraw();
+      }
+      return;
+    }
+    if (!S.dragActive && S.rmbStart === null) {
+      const sq = squareAt(S, pos.x, pos.y);
+      if (sq !== S.hover) {
+        S.hover = sq;
+        updateCursor(sq);
+      }
+    }
+  };
+
+  const onPointerUp = (e: PointerEvent) => {
+    try {
+      if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    if (e.button === 2) {
+      const start = S.rmbStart;
+      if (start === null) return;
+      const wasDrag = S.rmbDragActive;
+      S.rmbStart = null;
+      S.rmbDragActive = false;
+      S.rmbHover = null;
+      const pos = localPos(e);
+      const target = squareAt(S, pos.x, pos.y);
+      if (target !== null && target !== start) {
+        toggleUserArrow(start, target);
+      } else if (target === start && !wasDrag) {
+        toggleUserHighlight(start);
+      } else {
+        requestDraw();
+      }
+      return;
+    }
+    if (e.button !== 0) return;
+    if (inputLocked() || S.pressed === null) return;
+    const pressed = S.pressed;
+    const wasDrag = S.dragActive;
+    S.pressed = null;
+    S.dragActive = false;
+    if (wasDrag) {
+      const pos = localPos(e);
+      const target = squareAt(S, pos.x, pos.y);
+      if (target !== null && target !== pressed && S.targets.has(target)) {
+        executeMoves(S.targets.get(target)!);
+        return;
+      }
+      if (target !== pressed) clearSelection();
+      draw();
+    }
+    const pos = localPos(e);
+    updateCursor(squareAt(S, pos.x, pos.y));
+    if (!wasDrag) requestDraw();
+  };
+
+  const onPointerLeave = () => {
+    S.hover = null;
+    if (!S.dragActive) canvas.style.cursor = 'default';
+  };
+
+  const onContextMenu = (e: Event) => e.preventDefault();
+
+  // ---- Отрисовка ---------------------------------------------------------
+  let drawFn: () => void;
+
+  const buildStaticLayer = (
+    side: number,
+    px: number,
+  ): { layer: HTMLCanvasElement; cacheable: boolean } | null => {
+    const layer = document.createElement('canvas');
+    layer.width = px;
+    layer.height = px;
+    const lctx = layer.getContext('2d');
+    if (!lctx) return null;
+    const scale = px / side;
+    lctx.setTransform(scale, 0, 0, scale, 0, 0);
+    lctx.imageSmoothingEnabled = true;
+    lctx.imageSmoothingQuality = 'high';
+
+    const theme = get_board_theme(S.themeId);
+    let drewTexture = false;
+    let cacheable = true;
+    if (theme.image) {
+      const img = ensureImage(boardTextureUrl(theme.image), requestDraw);
+      if (img) {
+        lctx.save();
+        lctx.imageSmoothingEnabled = true;
+        lctx.imageSmoothingQuality = 'high';
+        lctx.drawImage(img, 0, 0, img.naturalWidth || img.width, img.naturalHeight || img.height, 0, 0, side, side);
+        lctx.restore();
+        drewTexture = true;
+      } else {
+        // Текстура ещё грузится — не кэшируем слой, перерисуем после загрузки.
+        cacheable = false;
+      }
+    }
+    if (!drewTexture) {
+      const s = side / 8;
+      for (let file = 0; file < 8; file++) {
+        for (let rank = 0; rank < 8; rank++) {
+          const sq = `${FILES[file]}${rank + 1}`;
+          const rect = squareRect(S, sq);
+          const light = isLightSquare(sq);
+          lctx.fillStyle = light ? theme.light : theme.dark;
+          lctx.fillRect(rect.x, rect.y, rect.w + 0.5, rect.h + 0.5);
+          if (theme.wood && s >= 8) {
+            lctx.save();
+            lctx.beginPath();
+            lctx.rect(rect.x, rect.y, rect.w, rect.h);
+            lctx.clip();
+            if (light) {
+              const sheen = lctx.createLinearGradient(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h);
+              sheen.addColorStop(0, 'rgba(255,246,230,0.118)');
+              sheen.addColorStop(1, 'rgba(120,78,36,0.071)');
+              lctx.fillStyle = sheen;
+              lctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+            }
+            let seed = (sqFile(sq) + 1) * 7919 + sqRank(sq) * 31 + (light ? 11 : 29);
+            const rnd = () => {
+              seed = (seed * 1664525 + 1013904223) >>> 0;
+              return seed / 4294967296;
+            };
+            const strokes = light
+              ? ['rgba(150,102,54,0.133)', 'rgba(255,244,224,0.188)', 'rgba(172,124,74,0.094)']
+              : ['rgba(62,34,12,0.18)', 'rgba(206,156,98,0.11)', 'rgba(92,54,24,0.125)'];
+            const width = Math.max(0.8, rect.h / 62);
+            for (let i = 0; i < 6; i++) {
+              const baseY = rect.y + (rect.h * (i + 0.5)) / 6 + (rnd() * 2 - 1) * 0.028 * rect.h;
+              const amp = rect.h * (0.018 + rnd() * 0.022);
+              const phase = rnd();
+              lctx.strokeStyle = strokes[i % 3];
+              lctx.lineWidth = width * (i % 2 ? 1 : 0.7);
+              lctx.beginPath();
+              lctx.moveTo(rect.x - 1, baseY);
+              const steps = 4;
+              for (let st = 1; st <= steps; st++) {
+                const xMid = rect.x + (rect.w * (st - 0.5)) / steps;
+                const xEnd = rect.x + (rect.w * st) / steps;
+                const ctrlY = baseY + Math.sin((phase + st * 0.55) * Math.PI * 2) * amp;
+                const endY = baseY + Math.sin((phase + (st - 0.45) * 0.55) * Math.PI * 2) * amp * 0.55;
+                lctx.quadraticCurveTo(xMid, ctrlY, xEnd, endY);
+              }
+              lctx.stroke();
+            }
+            lctx.restore();
+          }
+        }
+      }
+    }
+    return { layer, cacheable };
+  };
+
+  const buildCoordLayer = (side: number, px: number, lightBase: number, darkBase: number): HTMLCanvasElement | null => {
+    const layer = document.createElement('canvas');
+    layer.width = px;
+    layer.height = px;
+    const lctx = layer.getContext('2d');
+    if (!lctx) return null;
+    const scale = px / side;
+    lctx.setTransform(scale, 0, 0, scale, 0, 0);
+    const s = side / 8;
+    const coordSize = Math.max(9, Math.round(s * 0.155));
+    lctx.font = `700 ${coordSize}px "Segoe UI", sans-serif`;
+    const margin = Math.max(4, s * 0.075);
+    for (let file = 0; file < 8; file++) {
+      for (let rank = 0; rank < 8; rank++) {
+        const sq = `${FILES[file]}${rank + 1}`;
+        const r = squareRect(S, sq);
+        const lum = isLightSquare(sq) ? lightBase : darkBase;
+        lctx.fillStyle = lum > 0.42 ? 'rgba(58,78,69,0.8039)' : 'rgba(238,244,240,0.8039)';
+        const onBottomRow =
+          (S.orientation === 'w' && rank === 0) || (S.orientation === 'b' && rank === 7);
+        if (onBottomRow) {
+          lctx.textAlign = 'right';
+          lctx.textBaseline = 'bottom';
+          lctx.fillText(FILES[file], r.x + r.w - margin, r.y + r.h - margin * 0.5);
+        }
+        const squareCol = S.orientation === 'w' ? file : 7 - file;
+        const leftCol = S.orientation === 'w' ? 0 : 7;
+        if (squareCol === leftCol) {
+          lctx.textAlign = 'left';
+          lctx.textBaseline = 'top';
+          lctx.fillText(String(rank + 1), r.x + margin, r.y + margin * 0.4);
+        }
+      }
+    }
+    return layer;
+  };
+
+  const getShadowSprite = (radius: number, lifted: boolean, dpr: number): HTMLCanvasElement | null => {
+    const key = `${lifted ? 1 : 0}|${Math.round(radius * 10)}|${dpr}`;
+    const cached = shadowSprites.get(key);
+    if (cached) return cached;
+    const sidePx = Math.max(8, Math.ceil(radius * 2 * dpr));
+    const sprite = document.createElement('canvas');
+    sprite.width = sidePx;
+    sprite.height = sidePx;
+    const sctx = sprite.getContext('2d');
+    if (!sctx) return null;
+    const c = sidePx / 2;
+    const rPx = sidePx / 2;
+    const shadow = sctx.createRadialGradient(c, c, 0, c, c, rPx);
+    const a0 = (lifted ? 92 : 50) / 255;
+    const a6 = (lifted ? 34 : 18) / 255;
+    shadow.addColorStop(0, `rgba(0,0,0,${a0.toFixed(4)})`);
+    shadow.addColorStop(0.6, `rgba(0,0,0,${a6.toFixed(4)})`);
+    shadow.addColorStop(1, 'rgba(0,0,0,0)');
+    sctx.fillStyle = shadow;
+    sctx.beginPath();
+    sctx.ellipse(c, c, rPx, rPx * 0.55, 0, 0, Math.PI * 2);
+    sctx.fill();
+    if (shadowSprites.size > 64) shadowSprites.clear();
+    shadowSprites.set(key, sprite);
+    return sprite;
+  };
+
+  const drawPiece = (
+    ctx: CanvasRenderingContext2D,
+    symbol: string,
+    center: Pt,
+    s: number,
+    dpr: number,
+    opacity = 1,
+    lifted = false,
+    withShadow = true,
+  ) => {
+    // Мягкая тень под фигурой (готовый спрайт; отключается во время движения).
+    if (withShadow) {
+      const shadowCenter = { x: center.x, y: center.y + s * (lifted ? 0.34 : 0.3) };
+      const shadowRadius = s * (lifted ? 0.36 : 0.3);
+      const sprite = getShadowSprite(shadowRadius, lifted, dpr);
+      if (sprite) {
+        ctx.save();
+        ctx.globalAlpha = opacity;
+        ctx.drawImage(
+          sprite,
+          shadowCenter.x - shadowRadius,
+          shadowCenter.y - shadowRadius,
+          shadowRadius * 2,
+          shadowRadius * 2,
+        );
+        ctx.restore();
+      }
+    }
+
+    const size = Math.max(8, Math.round(s * (lifted ? 1.04 : 0.94)));
+    const piece = getPieceCanvas(symbol, size, dpr, S.pieceStyle, requestDraw);
+    if (!piece) return;
+    const left = Math.round(center.x - size / 2);
+    const top = Math.round(center.y - size / 2);
+    ctx.save();
+    ctx.globalAlpha = opacity;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(piece, 0, 0, piece.width, piece.height, left, top, size, size);
+    ctx.restore();
+  };
+
+  const drawArrow = (
+    ctx: CanvasRenderingContext2D,
+    from: string,
+    to: string,
+    kind: string,
+    s: number,
+  ) => {
+    const best = kind === 'best';
+    const color = best ? ARROW_BEST : ARROW_SECOND;
+    const points = buildArrowPoints(
+      S,
+      from,
+      to,
+      s,
+      s * (best ? 0.078 : 0.062),
+      s * (best ? 0.235 : 0.195),
+      s * (best ? 0.36 : 0.32),
+      0.26,
+      0.15,
+    );
+    if (!points) return;
+    const path = makePath(points);
+    ctx.save();
+    ctx.strokeStyle = `rgba(6,14,12,${(90 / 255).toFixed(4)})`;
+    ctx.lineWidth = s * 0.042;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.stroke(path);
+    ctx.fillStyle = rgba(color, best ? 220 : 155);
+    ctx.fill(path);
+    ctx.restore();
+  };
+
+  const drawUserArrow = (
+    ctx: CanvasRenderingContext2D,
+    from: string,
+    to: string,
+    s: number,
+    preview = false,
+  ) => {
+    const alpha = preview ? 120 : 191;
+    const color = `rgba(${USER_ARROW_RGB[0]},${USER_ARROW_RGB[1]},${USER_ARROW_RGB[2]},${(alpha / 255).toFixed(4)})`;
+    const underAlpha = (preview ? 55 : 92) / 255;
+    const points = buildArrowPoints(S, from, to, s, s * 0.0725, s * 0.235, s * 0.33);
+    if (!points) return;
+    const path = makePath(points);
+    ctx.save();
+    ctx.strokeStyle = `rgba(10,8,4,${underAlpha.toFixed(4)})`;
+    ctx.lineWidth = s * 0.045;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.stroke(path);
+    ctx.fillStyle = color;
+    ctx.fill(path);
+    ctx.restore();
+  };
+
+  const drawOverlay = (ctx: CanvasRenderingContext2D, side: number) => {
+    ctx.save();
+    ctx.fillStyle = `rgba(8,12,18,${(196 / 255).toFixed(4)})`;
+    ctx.fillRect(0, 0, side, side);
+    const cx = side / 2;
+    const cy = side / 2;
+
+    // Иконка-документ PGN.
+    const icon = { x: cx - 37, y: cy - 136, w: 74, h: 74 };
+    ctx.beginPath();
+    ctx.roundRect(icon.x, icon.y, icon.w, icon.h, 20);
+    ctx.strokeStyle = rgba(ACCENT, 190);
+    ctx.lineWidth = 2;
+    ctx.fillStyle = rgba(ACCENT, 26);
+    ctx.fill();
+    ctx.stroke();
+    ctx.font = '900 19px "Segoe UI", sans-serif';
+    ctx.fillStyle = ACCENT;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('PGN', cx, icon.y + icon.h / 2 + 1);
+
+    // Заголовок.
+    const titleSize = Math.max(17, Math.min(23, Math.round(side * 0.04)));
+    ctx.font = `700 ${titleSize}px "Segoe UI", sans-serif`;
+    ctx.fillStyle = TEXT;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(S.overlayTitle, cx, cy - 42 + 17, side - 48);
+
+    // Подзаголовок.
+    if (S.overlaySubtitle) {
+      const subSize = Math.max(11, Math.min(14, Math.round(side * 0.024)));
+      ctx.font = `400 ${subSize}px "Segoe UI", sans-serif`;
+      ctx.fillStyle = MUTED;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      const lines = wrapLines(ctx, S.overlaySubtitle, side * 0.74);
+      let y = cy + 2;
+      for (const line of lines) {
+        if (y - (cy + 2) + subSize > 70) break;
+        ctx.fillText(line, cx, y);
+        y += subSize * 1.45;
+      }
+    }
+    ctx.restore();
+  };
+
+  const drawBadge = (ctx: CanvasRenderingContext2D, s: number) => {
+    if (!S.moveBadge || S.overlayTitle) return;
+    const { square, key } = S.moveBadge;
+    const info = CATEGORIES[key as keyof typeof CATEGORIES];
+    if (!info) return;
+    const rect = squareRect(S, square);
+    const badgeSize = Math.max(12, Math.round(s * 0.31));
+    const margin = Math.max(1, Math.round(s * 0.02));
+    const left = Math.round(rect.x + rect.w) - badgeSize - margin;
+    const top = Math.round(rect.y) + margin;
+    const url = badgeUrl(key);
+    if (url) {
+      const img = ensureImage(url, requestDraw);
+      if (!img) return;
+      ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, img.naturalWidth || img.width, img.naturalHeight || img.height, left, top, badgeSize, badgeSize);
+      ctx.restore();
+      return;
+    }
+    // Запасной вариант: круг с символом категории.
+    const radius = badgeSize / 2;
+    const center = { x: rect.x + rect.w - radius - margin, y: rect.y + radius + margin };
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.2824)';
+    ctx.beginPath();
+    ctx.ellipse(center.x, center.y + s * 0.032, radius, radius, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = info.color;
+    ctx.strokeStyle = 'rgba(255,255,255,0.6275)';
+    ctx.lineWidth = Math.max(1, s * 0.022);
+    ctx.beginPath();
+    ctx.arc(center.x, center.y, radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    const symbol = info.symbol;
+    const fontSize = Math.max(9, Math.round(radius * (symbol.length === 1 ? 1.22 : 0.98)));
+    ctx.font = `900 ${fontSize}px ${symbol === '★' ? '"Segoe UI Symbol"' : '"Segoe UI"'}, sans-serif`;
+    ctx.fillStyle = luminance(info.color) > 0.3 ? '#102028' : '#FFFFFF';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(symbol, center.x, center.y + 1);
+    ctx.restore();
+  };
+
+  drawFn = () => {
+    const boardSide = S.size;
+    const s = boardSide / 8;
+    const dpr = window.devicePixelRatio || 1;
+    const px = Math.max(1, Math.round(boardSide * dpr));
+    if (canvas.width !== px || canvas.height !== px) {
+      canvas.width = px;
+      canvas.height = px;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (s <= 2) return;
+    const scale = canvas.width / boardSide;
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    const side = boardSide;
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(0, 0, side, side, 14);
+    ctx.clip();
+
+    // 1. Клетки (статический слой кэшируется в offscreen-canvas).
+    const theme = get_board_theme(S.themeId);
+    const layerKey = `${theme.id}|${S.orientation}|${side}|${px}`;
+    if (!staticLayer || staticLayerKey !== layerKey) {
+      const built = buildStaticLayer(side, px);
+      if (built) {
+        ctx.drawImage(built.layer, 0, 0, px, px, 0, 0, side, side);
+        if (built.cacheable) {
+          staticLayer = built.layer;
+          staticLayerKey = layerKey;
+        } else {
+          staticLayer = null;
+          staticLayerKey = '';
+        }
+      }
+    } else {
+      ctx.drawImage(staticLayer, 0, 0, px, px, 0, 0, side, side);
+    }
+
+    const lightBase = luminance(theme.light);
+    const darkBase = luminance(theme.dark);
+    const baseLum = (sq: string) => (isLightSquare(sq) ? lightBase : darkBase);
+
+    // 2. Подсветка последнего хода.
+    if (S.lastMove) {
+      for (const sq of S.lastMove) {
+        if (!sq) continue;
+        const r = squareRect(S, sq);
+        ctx.fillStyle = `rgba(246,213,92,${(96 / 255).toFixed(4)})`;
+        ctx.fillRect(r.x, r.y, r.w, r.h);
+      }
+    }
+
+    // 2.2. Лёгкая подсветка клетки цветом бейджа оценки хода.
+    if (S.moveBadge && !S.overlayTitle) {
+      const info = CATEGORIES[S.moveBadge.key as keyof typeof CATEGORIES];
+      if (info) {
+        const r = squareRect(S, S.moveBadge.square);
+        ctx.fillStyle = rgba(info.color, 78);
+        ctx.fillRect(r.x, r.y, r.w, r.h);
+      }
+    }
+
+    // 2.5. Пользовательские подсветки правой кнопкой мыши.
+    if (S.userHighlights.size && !S.overlayTitle) {
+      for (const sq of Array.from(S.userHighlights).sort()) {
+        const r = squareRect(S, sq);
+        ctx.fillStyle = `rgba(${USER_HIGHLIGHT[0]},${USER_HIGHLIGHT[1]},${USER_HIGHLIGHT[2]},${(USER_HIGHLIGHT[3] / 255).toFixed(4)})`;
+        ctx.fillRect(r.x, r.y, r.w, r.h);
+      }
+    }
+
+    // 3. Выделенная клетка.
+    if (S.selected !== null) {
+      const r = squareRect(S, S.selected);
+      ctx.fillStyle = rgba('#3DDC97', 105);
+      ctx.fillRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+      ctx.strokeStyle = rgba('#3DDC97', 235);
+      ctx.lineWidth = Math.max(2, s * 0.035);
+      ctx.beginPath();
+      ctx.roundRect(r.x + 2, r.y + 2, r.w - 4, r.h - 4, 5);
+      ctx.stroke();
+    }
+
+    // 4. Шах королю.
+    if (S.board.isCheck()) {
+      const kingChar = S.board.turn() === 'w' ? 'K' : 'k';
+      const pieces = fenPieces(S.fen);
+      const kingSq = Object.keys(pieces).find((sq) => pieces[sq] === kingChar);
+      if (kingSq) {
+        const center = squareCenter(S, kingSq);
+        const radius = s * 0.78;
+        const gradient = ctx.createRadialGradient(center.x, center.y, 0, center.x, center.y, radius);
+        gradient.addColorStop(0, 'rgba(255,68,82,0.9216)');
+        gradient.addColorStop(0.55, 'rgba(255,68,82,0.4902)');
+        gradient.addColorStop(1, 'rgba(255,68,82,0)');
+        ctx.fillStyle = gradient;
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 5. Допустимые ходы.
+    if (S.selected !== null && S.targets.size) {
+      for (const [target, moves] of S.targets) {
+        const center = squareCenter(S, target);
+        const isCapture = moves.some((m) => /[ce]/.test(m.flags || ''));
+        const darkOnLight = baseLum(target) > 0.42;
+        const rgb = darkOnLight ? [8, 18, 15] : [240, 244, 248];
+        if (isCapture) {
+          const radius = s * 0.435;
+          const ringAlpha = darkOnLight ? 66 : 92;
+          ctx.strokeStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${(ringAlpha / 255).toFixed(4)})`;
+          ctx.lineWidth = s * 0.072;
+          ctx.beginPath();
+          ctx.arc(center.x, center.y, radius, 0, Math.PI * 2);
+          ctx.stroke();
+        } else {
+          const radius = s * 0.145;
+          const dotAlpha = darkOnLight ? 74 : 96;
+          ctx.fillStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${(dotAlpha / 255).toFixed(4)})`;
+          ctx.beginPath();
+          ctx.arc(center.x, center.y, radius, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    // 6. Фигуры.
+    const piecesMap = fenPieces(S.fen);
+    const dragSquare = S.dragActive ? S.pressed : null;
+    const animTargets = new Set<string>([
+      ...S.anim.parts.map((p) => p.to),
+      ...S.anim.setupSlides.map((p) => p.to),
+    ]);
+    const hiddenSquares = new Set<string>([...animTargets, ...S.anim.hidden]);
+    for (const sq of Object.keys(piecesMap).sort()) {
+      if (sq === dragSquare || hiddenSquares.has(sq)) continue;
+      drawPiece(ctx, piecesMap[sq], squareCenter(S, sq), s, dpr, 1, false);
+    }
+
+    // 6.4. Проявление фигур при расстановке (fade-in).
+    if (S.anim.setupFades.length) {
+      const alpha = Math.max(0, Math.min(1, S.anim.fadeProgress));
+      if (alpha > 0) {
+        for (const part of S.anim.setupFades) {
+          drawPiece(ctx, part.symbol, squareCenter(S, part.square), s, dpr, alpha, false);
+        }
+      }
+    }
+
+    // 6.5. Плавно скользящие фигуры (ходы, отмена, расстановка).
+    // При активном GPU-слое ходовые фигуры уже анимируются в DOM через transform.
+    if (S.anim.parts.length && !animOverlayActive) {
+      const t = Math.max(0, Math.min(1, S.anim.progress));
+      for (const part of S.anim.parts) {
+        const start = squareCenter(S, part.from);
+        const end = squareCenter(S, part.to);
+        const center = { x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t };
+        drawPiece(ctx, part.symbol, center, s, dpr, 1, true, false);
+      }
+    }
+    if (S.anim.setupSlides.length) {
+      const t = Math.max(0, Math.min(1, S.anim.progress));
+      for (const part of S.anim.setupSlides) {
+        const center = {
+          x: (part.fromUnit.x + (part.toUnit.x - part.fromUnit.x) * t) * boardSide,
+          y: (part.fromUnit.y + (part.toUnit.y - part.fromUnit.y) * t) * boardSide,
+        };
+        drawPiece(ctx, part.symbol, center, s, dpr, 1, false, false);
+      }
+    }
+
+    // 7. Координаты (кэшированный прозрачный слой).
+    if (!coordLayer || coordLayerKey !== layerKey) {
+      const built = buildCoordLayer(side, px, lightBase, darkBase);
+      if (built) {
+        coordLayer = built;
+        coordLayerKey = layerKey;
+      }
+    }
+    if (coordLayer) {
+      ctx.drawImage(coordLayer, 0, 0, px, px, 0, 0, side, side);
+    }
+
+    // 8. Стрелки лучших ходов.
+    if (S.arrows.length && !S.overlayTitle) {
+      for (let i = S.arrows.length - 1; i >= 0; i--) {
+        const arrow = S.arrows[i];
+        drawArrow(ctx, arrow.from, arrow.to, arrow.kind, s);
+      }
+    }
+
+    // 8.5. Пользовательские стрелки и их предпросмотр.
+    if (!S.overlayTitle) {
+      for (let i = S.userArrows.length - 1; i >= 0; i--) {
+        drawUserArrow(ctx, S.userArrows[i][0], S.userArrows[i][1], s);
+      }
+      if (
+        S.rmbStart !== null &&
+        S.rmbDragActive &&
+        S.rmbHover !== null &&
+        S.rmbHover !== S.rmbStart
+      ) {
+        drawUserArrow(ctx, S.rmbStart, S.rmbHover, s, true);
+      }
+    }
+
+    // 8.6. Круглый бейдж оценки хода.
+    drawBadge(ctx, s);
+
+    // 9. Перетаскиваемая фигура.
+    if (S.dragActive && dragSquare !== null) {
+      const piece = piecesMap[dragSquare];
+      if (piece) {
+        const center = { x: S.dragPos.x + S.dragOffset.x, y: S.dragPos.y + S.dragOffset.y };
+        drawPiece(ctx, piece, center, s, dpr, 0.94, true, false);
+      }
+    }
+
+    // 10. Оверлей пустого состояния.
+    if (S.overlayTitle) {
+      drawOverlay(ctx, side);
+    }
+
+    ctx.restore();
+
+    // Внешняя тонкая рамка.
+    ctx.strokeStyle = 'rgba(255,255,255,0.0941)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(0.5, 0.5, side - 1, side - 1, 14);
+    ctx.stroke();
+  };
+
+  function draw() {
+    drawFn();
+  }
+
+  // ---- Публичный API виджета --------------------------------------------
+  const setBoard: BoardHandle['setBoard'] = (
+    fen,
+    lastMove,
+    interactive,
+    orientation,
+    overlayTitle = '',
+    overlaySubtitle = '',
+    animate = true,
+    setupAnimation = false,
+  ) => {
+    const oldFen = S.fen;
+    const oldOrientation = S.orientation;
+    const positionChanged = fen !== oldFen;
+    const orientationChanged = orientation !== S.orientation;
+    let animParts: AnimPart[] = [];
+    let setupSlides: SetupSlide[] = [];
+    let setupFades: SetupFade[] = [];
+    if (setupAnimation && !overlayTitle && (positionChanged || orientationChanged)) {
+      const setup = buildSetupAnimation(oldFen, fen, oldOrientation, orientation);
+      setupSlides = setup.slides;
+      setupFades = setup.fades;
+    } else if (positionChanged && animate && !overlayTitle) {
+      animParts = detectMoveParts(oldFen, fen, lastMove);
+    }
+    try {
+      S.board = new Chess(fen);
+    } catch {
+      /* оставляем прежнюю доску */
+    }
+    S.fen = fen;
+    S.lastMove = lastMove;
+    S.interactive = !!interactive && !overlayTitle;
+    S.orientation = orientation;
+    S.overlayTitle = overlayTitle;
+    S.overlaySubtitle = overlaySubtitle;
+    if (positionChanged || overlayTitle) {
+      S.userHighlights.clear();
+      S.userArrows = [];
+      S.rmbStart = null;
+      S.rmbDragActive = false;
+      S.rmbHover = null;
+    }
+    if (setupSlides.length || setupFades.length) {
+      startSetupAnimation(setupSlides, setupFades);
+    } else if (positionChanged) {
+      if (animParts.length) startAnimation(animParts);
+      else stopAnimation();
+    } else if (orientationChanged || overlayTitle || setupAnimation) {
+      stopAnimation();
+    }
+    clearSelection();
+    S.hover = null;
+    updateCursor(null);
+    draw();
+  };
+
+  const animateUndo: BoardHandle['animateUndo'] = (
+    fen,
+    lastMove,
+    stages,
+    orientation,
+    durationMs = UNDO_ANIMATION_MS,
+  ) => {
+    try {
+      S.board = new Chess(fen);
+    } catch {
+      /* ignore */
+    }
+    S.fen = fen;
+    S.lastMove = lastMove;
+    S.interactive = false;
+    if (orientation) S.orientation = orientation;
+    S.overlayTitle = '';
+    S.overlaySubtitle = '';
+    S.userHighlights.clear();
+    S.userArrows = [];
+    S.rmbStart = null;
+    S.rmbDragActive = false;
+    S.rmbHover = null;
+    clearSelection();
+    S.hover = null;
+    updateCursor(null);
+    const valid = stages.filter((st) => st.parts.length > 0);
+    if (valid.length) {
+      startAnimation(valid[0].parts, valid[0].hidden, valid.slice(1), durationMs);
+    } else {
+      stopAnimation();
+      draw();
+    }
+  };
+
+  const setMoveBadge: BoardHandle['setMoveBadge'] = (square, key) => {
+    const next =
+      square && key && key in CATEGORIES ? { square, key } : null;
+    const same =
+      (next === null && S.moveBadge === null) ||
+      (next !== null && S.moveBadge !== null && next.square === S.moveBadge.square && next.key === S.moveBadge.key);
+    if (!same) {
+      S.moveBadge = next;
+      requestDraw();
+    }
+  };
+
+  const setArrows: BoardHandle['setArrows'] = (arrows) => {
+    const cleaned = (arrows || [])
+      .filter((a) => a.from && a.to && a.from !== a.to)
+      .map((a) => ({ from: a.from, to: a.to, kind: a.kind }));
+    const same =
+      cleaned.length === S.arrows.length &&
+      cleaned.every(
+        (a, i) => a.from === S.arrows[i].from && a.to === S.arrows[i].to && a.kind === S.arrows[i].kind,
+      );
+    if (!same) {
+      S.arrows = cleaned;
+      requestDraw();
+    }
+  };
+
+  const cancelAnimation: BoardHandle['cancelAnimation'] = () => {
+    stopAnimation();
+  };
+
+  const setTheme: BoardHandle['setTheme'] = (id) => {
+    const theme = get_board_theme(id);
+    if (theme.id !== S.themeId) {
+      S.themeId = theme.id;
+      requestDraw();
+    }
+  };
+
+  const setPieceStyle: BoardHandle['setPieceStyle'] = (id) => {
+    if (id !== S.pieceStyle) {
+      S.pieceStyle = id;
+      preloadPieces(S.pieceStyle, Math.max(8, Math.round(S.size / 8)), window.devicePixelRatio || 1, requestDraw);
+      requestDraw();
+    }
+  };
+
+  // ---- Размер ------------------------------------------------------------
+  const resize = () => {
+    const rect = wrap.getBoundingClientRect();
+    const size = Math.round(Math.min(rect.width, rect.height));
+    if (size <= 0 || size === S.size) return;
+    S.size = size;
+    const dpr = window.devicePixelRatio || 1;
+    preloadPieces(S.pieceStyle, Math.max(8, Math.round(size / 8)), dpr, requestDraw);
+    draw();
+  };
+
+  const resizeObserver = new ResizeObserver(() => resize());
+
+  canvas.addEventListener('pointerdown', onPointerDown);
+  canvas.addEventListener('pointermove', onPointerMove);
+  canvas.addEventListener('pointerup', onPointerUp);
+  canvas.addEventListener('pointerleave', onPointerLeave);
+  canvas.addEventListener('contextmenu', onContextMenu);
+  resizeObserver.observe(wrap);
+
+  resize();
+
+  return {
+    handle: {
+      setBoard,
+      animateUndo,
+      setMoveBadge,
+      setArrows,
+      clearUserMarks,
+      cancelAnimation,
+      setTheme,
+      setPieceStyle,
+    },
+    destroy: () => {
+      destroyed = true;
+      stopAnimRaf();
+      clearAnimOverlay();
+      if (drawRaf) cancelAnimationFrame(drawRaf);
+      staticLayer = null;
+      staticLayerKey = '';
+      coordLayer = null;
+      coordLayerKey = '';
+      shadowSprites.clear();
+      resizeObserver.disconnect();
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
+      canvas.removeEventListener('contextmenu', onContextMenu);
+    },
+    // Внутренние хуки для компонента (проверка открытого окна превращения).
+    setPromoChecker,
+  } as Controller & { setPromoChecker: (fn: () => boolean) => void };
+}
+
+function BoardCanvasImpl({
+  handleRef,
+  style,
+  initialTheme = 'classic',
+  initialPieceStyle = 'classic',
+  onMoveRequested,
+  onAnimationFinished,
+}: Props) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const animLayerRef = useRef<HTMLDivElement>(null);
+  const ctrlRef = useRef<(Controller & { setPromoChecker?: (fn: () => boolean) => void }) | null>(null);
+  const callbacksRef = useRef({ onMoveRequested, onAnimationFinished });
+  callbacksRef.current = { onMoveRequested, onAnimationFinished };
+  const promoOpenRef = useRef(false);
+  const pieceStyleRef = useRef(initialPieceStyle);
+  const [promo, setPromo] = useState<{ left: number; top: number; moves: Move[] } | null>(null);
+  promoOpenRef.current = !!promo;
+
+  useImperativeHandle(
+    handleRef,
+    () => ({
+      setBoard: (...args) => ctrlRef.current?.handle.setBoard(...args),
+      animateUndo: (...args) => ctrlRef.current?.handle.animateUndo(...args),
+      setMoveBadge: (...args) => ctrlRef.current?.handle.setMoveBadge(...args),
+      setArrows: (...args) => ctrlRef.current?.handle.setArrows(...args),
+      clearUserMarks: () => ctrlRef.current?.handle.clearUserMarks(),
+      cancelAnimation: () => ctrlRef.current?.handle.cancelAnimation(),
+      setTheme: (...args) => ctrlRef.current?.handle.setTheme(...args),
+      setPieceStyle: (id: string) => {
+        pieceStyleRef.current = id;
+        ctrlRef.current?.handle.setPieceStyle(id);
+      },
+    }),
+    [],
+  );
+
+  // Создаём контроллер в layout-эффекте, чтобы родительские layout-эффекты
+  // (синхронизация доски после монтирования) уже могли вызывать его API.
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    const wrap = wrapRef.current;
+    const animLayer = animLayerRef.current;
+    if (!canvas || !wrap || !animLayer) return;
+    const ctrl = createController(
+      canvas,
+      wrap,
+      animLayer,
+      callbacksRef,
+      setPromo,
+      initialTheme,
+      initialPieceStyle,
+    ) as Controller & { setPromoChecker: (fn: () => boolean) => void };
+    ctrl.setPromoChecker(() => promoOpenRef.current);
+    ctrlRef.current = ctrl;
+    return () => {
+      ctrl.destroy();
+      ctrlRef.current = null;
+    };
+    // Контроллер создаётся один раз; начальные тема и стиль читаются из пропсов.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Клавиатура в окне превращения пешки.
+  useEffect(() => {
+    if (!promo) return;
+    const onKey = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      if (key === 'escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPromo(null);
+        return;
+      }
+      const map: Record<string, string> = {
+        q: 'q',
+        r: 'r',
+        b: 'b',
+        n: 'n',
+        f: 'q',
+        d: 'q',
+        l: 'r',
+        c: 'b',
+        k: 'n',
+      };
+      const piece = map[key];
+      if (piece) {
+        e.preventDefault();
+        e.stopPropagation();
+        const chosen = promo.moves.find((m) => m.promotion === piece);
+        setPromo(null);
+        if (chosen) callbacksRef.current.onMoveRequested({ from: chosen.from, to: chosen.to, promotion: chosen.promotion });
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [promo]);
+
+  const color = promo?.moves[0]?.color ?? 'w';
+
+  return (
+    <div className="board-wrap" ref={wrapRef} style={style}>
+      <canvas ref={canvasRef} className="board-canvas" />
+      <div className="board-anim-layer" ref={animLayerRef} />
+      {promo && (
+        <>
+          <div
+            className="promo-backdrop"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setPromo(null);
+            }}
+          />
+          <div className="promo-popup" style={{ left: promo.left, top: promo.top }}>
+            <div className="promo-title">Превращение пешки</div>
+            <div className="promo-row">
+              {PROMO_PIECES.map(({ piece, name }) => {
+                const symbol = color === 'w' ? piece.toUpperCase() : piece;
+                const move = promo.moves.find((m) => m.promotion === piece);
+                return (
+                  <button
+                    key={piece}
+                    type="button"
+                    className="promo-btn"
+                    title={name}
+                    onClick={() => {
+                      setPromo(null);
+                      if (move) {
+                        callbacksRef.current.onMoveRequested({
+                          from: move.from,
+                          to: move.to,
+                          promotion: move.promotion,
+                        });
+                      }
+                    }}
+                  >
+                    <PieceImg symbol={symbol} styleId={pieceStyleRef.current} size={56} />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// Доска обновляется императивно через BoardHandle; перерисовка React-дерева
+// нужна только при изменении геометрии/начальной темы, а не при каждом ходе
+// или обновлении оценки Stockfish.
+function boardCanvasPropsEqual(prev: Props, next: Props): boolean {
+  if (prev.handleRef !== next.handleRef) return false;
+  if (prev.initialTheme !== next.initialTheme) return false;
+  if (prev.initialPieceStyle !== next.initialPieceStyle) return false;
+  const a = prev.style;
+  const b = next.style;
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
+}
+
+export const BoardCanvas = memo(BoardCanvasImpl, boardCanvasPropsEqual);

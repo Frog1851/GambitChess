@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# Release artifacts / heavy binaries
+portable/
+release/
+*.exe
+*.msi
+*.zip
+*.7z
+*.dmg
+*.AppImage
+*.deb
+*.rpm
+
+# Local archives / legacy sources
+legacy_ref/
+
+# Logs and OS junk
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+desktop.ini
