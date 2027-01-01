@@ -189,7 +189,7 @@ build.bat             Release-сборка и раскладка артефак�
 ## 🛠 О разработке и благодарности (Credits)
 
 - **Архитектура и код** написаны в связке с **DeepSeek V4.1 Flash** через **OpenCode**.
-- **Полировка интерфейса и анимаций** выполнена при участии **Gemini 4 Hydrogen**.
+- **Небольшие правки выполнены при участии **Gemini 4 Hydrogen**.
 - **Ассеты** (наборы фигур, текстуры досок, звуки, значки оценок) собраны автором вручную.
 - **Stockfish 19** — замечательный open-source движок сообщества [official-stockfish/Stockfish](https://github.com/official-stockfish/Stockfish) (GNU GPLv3).
 - Проект использует открытые технологии: [Tauri](https://tauri.app/), [React](https://react.dev/), [Vite](https://vite.dev/), [TypeScript](https://www.typescriptlang.org/), [chess.js](https://github.com/jhlywa/chess.js), [Tailwind CSS](https://tailwindcss.com/).
