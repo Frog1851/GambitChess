@@ -3,24 +3,30 @@ chcp 65001 >nul
 setlocal EnableExtensions
 cd /d "%~dp0"
 
+set "PY=%CD%\.venv\Scripts\python.exe"
+set "SF_DEST=%CD%\engine\stockfish.exe"
+set "SF_URL=https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-windows-x86-64-universal.zip"
+set "SF_ZIP=%TEMP%\stockfish-windows-x86-64-universal.zip"
+set "SF_DIR=%TEMP%\stockfish-windows-x86-64-universal-extract"
+
 echo [1/3] Создание виртуального окружения .venv...
-if not exist ".venv\Scripts\python.exe" (
+if not exist "%PY%" (
     py -3 -m venv .venv 2>nul || python -m venv .venv
 )
-if not exist ".venv\Scripts\python.exe" (
+if not exist "%PY%" (
     echo Не удалось создать окружение. Установите Python 3.10+ и повторите запуск.
     pause
     exit /b 1
 )
 
 echo [2/3] Установка зависимостей из requirements.txt...
-".venv\Scripts\python.exe" -m pip install --upgrade pip
+"%PY%" -m pip install --upgrade pip
 if errorlevel 1 (
     echo Не удалось обновить pip. Проверьте подключение к интернету.
     pause
     exit /b 1
 )
-".venv\Scripts\python.exe" -m pip install -r requirements.txt
+"%PY%" -m pip install -r requirements.txt
 if errorlevel 1 (
     echo Не удалось установить зависимости из requirements.txt.
     pause
@@ -28,23 +34,28 @@ if errorlevel 1 (
 )
 
 echo [3/3] Проверка движка Stockfish...
-if not exist "engine\stockfish.exe" (
-    if not exist "engine" mkdir "engine"
-    echo Файл engine\stockfish.exe не найден — скачиваем актуальный Stockfish для Windows...
+if not exist "%SF_DEST%" (
+    if not exist "%CD%\engine" mkdir "%CD%\engine"
+    echo Файл engine\stockfish.exe не найден - скачиваем Stockfish для Windows...
     powershell -NoProfile -ExecutionPolicy Bypass -Command ^
         "$ErrorActionPreference = 'Stop';" ^
-        "$url = 'https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-windows-x86-64-universal.zip';" ^
-        "$zip = Join-Path $env:TEMP 'stockfish-windows-x86-64-universal.zip';" ^
-        "$extract = Join-Path $env:TEMP 'stockfish-windows-universal-extract';" ^
-        "if (Test-Path $extract) { Remove-Item -Recurse -Force $extract };" ^
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;" ^
+        "$url = '%SF_URL%';" ^
+        "$zip = '%SF_ZIP%';" ^
+        "$extract = '%SF_DIR%';" ^
+        "if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force };" ^
+        "if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force };" ^
         "Write-Host 'Downloading Stockfish archive...';" ^
         "Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing;" ^
-        "Expand-Archive -Path $zip -DestinationPath $extract -Force;" ^
-        "$exe = Get-ChildItem -Path $extract -Recurse -Filter 'stockfish*.exe' | Select-Object -First 1;" ^
+        "Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force;" ^
+        "$exe = Get-ChildItem -LiteralPath $extract -Recurse -Filter 'stockfish*.exe' -File | Select-Object -First 1;" ^
         "if (-not $exe) { throw 'No stockfish*.exe found in archive' };" ^
-        "$dest = Join-Path (Get-Location).Path 'engine\stockfish.exe';" ^
-        "Copy-Item -Force $exe.FullName $dest;" ^
-        "Remove-Item -Recurse -Force $extract -ErrorAction SilentlyContinue;"
+        "$dest = '%SF_DEST%';" ^
+        "$destDir = Split-Path -Parent $dest;" ^
+        "if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null };" ^
+        "Copy-Item -LiteralPath $exe.FullName -Destination $dest -Force;" ^
+        "Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue;" ^
+        "Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue;"
     if errorlevel 1 (
         echo Не удалось скачать или распаковать Stockfish.
         echo Скачайте архив вручную: https://github.com/official-stockfish/Stockfish/releases/latest
@@ -52,7 +63,7 @@ if not exist "engine\stockfish.exe" (
         pause
         exit /b 1
     )
-    if not exist "engine\stockfish.exe" (
+    if not exist "%SF_DEST%" (
         echo Не удалось найти engine\stockfish.exe после распаковки архива.
         pause
         exit /b 1
