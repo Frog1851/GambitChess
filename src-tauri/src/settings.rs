@@ -83,6 +83,10 @@ pub const PIECE_STYLE_IDS: &[&str] = &[
     "wood",
 ];
 
+fn default_puzzle_rating() -> i32 {
+    1000
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -99,6 +103,14 @@ pub struct AppSettings {
     pub time_control: String,
     pub ui_theme: String,
     pub accent: String,
+    #[serde(default = "default_puzzle_rating")]
+    pub puzzle_rating: i32,
+    #[serde(default)]
+    pub puzzle_streak: i32,
+    #[serde(default)]
+    pub solved_puzzles: Vec<String>,
+    #[serde(default)]
+    pub lessons_completed: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -117,6 +129,10 @@ impl Default for AppSettings {
             time_control: DEFAULT_TIME_CONTROL.to_string(),
             ui_theme: DEFAULT_UI_THEME.to_string(),
             accent: DEFAULT_ACCENT.to_string(),
+            puzzle_rating: default_puzzle_rating(),
+            puzzle_streak: 0,
+            solved_puzzles: Vec::new(),
+            lessons_completed: Vec::new(),
         }
     }
 }
@@ -304,6 +320,18 @@ fn as_bool(value: Option<&Value>, default: bool) -> bool {
     }
 }
 
+fn json_string_list(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn as_int(value: Option<&Value>, default: i32) -> i32 {
     match value {
         Some(Value::Number(n)) => n
@@ -421,6 +449,12 @@ pub fn load_settings(app: &AppHandle) -> AppSettings {
             .unwrap_or(DEFAULT_ACCENT),
     );
 
+    let puzzle_rating = as_int(Some(json_get(&data, "puzzles/rating", &null)), default_puzzle_rating())
+        .clamp(400, 3000);
+    let puzzle_streak = as_int(Some(json_get(&data, "puzzles/streak", &null)), 0).max(0);
+    let solved_puzzles = json_string_list(json_get(&data, "puzzles/solved", &null));
+    let lessons_completed = json_string_list(json_get(&data, "lessons/completed", &null));
+
     AppSettings {
         engine_path,
         elo,
@@ -435,6 +469,10 @@ pub fn load_settings(app: &AppHandle) -> AppSettings {
         time_control,
         ui_theme,
         accent,
+        puzzle_rating,
+        puzzle_streak,
+        solved_puzzles,
+        lessons_completed,
     }
 }
 
@@ -492,6 +530,33 @@ pub fn save_settings(app: &AppHandle, settings: &AppSettings) {
             "ui/accent",
             Value::String(normalize_accent(&settings.accent)),
         ),
+        (
+            "puzzles/rating",
+            Value::from(settings.puzzle_rating.clamp(400, 3000)),
+        ),
+        ("puzzles/streak", Value::from(settings.puzzle_streak.max(0))),
+        (
+            "puzzles/solved",
+            Value::Array(
+                settings
+                    .solved_puzzles
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        ),
+        (
+            "lessons/completed",
+            Value::Array(
+                settings
+                    .lessons_completed
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        ),
     ];
     for (key, value) in values {
         json_put(&mut data, key, value);
@@ -533,6 +598,38 @@ mod tests {
         assert!(!is_valid_board_theme("nope"));
         assert_eq!(BOARD_THEME_IDS.len(), 40);
         assert_eq!(PIECE_STYLE_IDS.len(), 44);
+    }
+
+    #[test]
+    fn training_progress_roundtrip() {
+        let mut data = json!({});
+        json_put(&mut data, "puzzles/rating", json!(1230));
+        json_put(&mut data, "puzzles/streak", json!(4));
+        json_put(&mut data, "puzzles/solved", json!(["mate1-w-1", "fork-p-1"]));
+        json_put(&mut data, "lessons/completed", json!(["castling", "en-passant"]));
+        let null = json!(null);
+        assert_eq!(as_int(Some(json_get(&data, "puzzles/rating", &null)), 1000), 1230);
+        assert_eq!(as_int(Some(json_get(&data, "puzzles/streak", &null)), 0), 4);
+        assert_eq!(
+            json_string_list(json_get(&data, "puzzles/solved", &null)),
+            vec!["mate1-w-1".to_string(), "fork-p-1".to_string()]
+        );
+        assert_eq!(
+            json_string_list(json_get(&data, "lessons/completed", &null)),
+            vec!["castling".to_string(), "en-passant".to_string()]
+        );
+
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        assert_eq!(value["puzzleRating"], json!(1000));
+        value["puzzleRating"] = json!(1450);
+        value["puzzleStreak"] = json!(7);
+        value["solvedPuzzles"] = json!(["mate1-w-1"]);
+        value["lessonsCompleted"] = json!(["pawn"]);
+        let parsed: AppSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.puzzle_rating, 1450);
+        assert_eq!(parsed.puzzle_streak, 7);
+        assert_eq!(parsed.solved_puzzles, vec!["mate1-w-1".to_string()]);
+        assert_eq!(parsed.lessons_completed, vec!["pawn".to_string()]);
     }
 
     #[test]

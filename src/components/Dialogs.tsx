@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import type { AppSettings, ParsedGame } from '../types';
 import {
   ACCENT_COLORS,
@@ -135,12 +136,13 @@ export function PgnDialog({ initialText, onCancel, onLoad }: PgnDialogProps) {
 // ===========================================================================
 // Настройки
 // ===========================================================================
-function ThemePreview({ theme }: { theme: BoardTheme }) {
+function ThemePreview({ theme, large = false }: { theme: BoardTheme; large?: boolean }) {
+  const boardClass = `mini-board${large ? ' mini-board-lg' : ''}`;
   if (theme.image) {
     const style: CSSProperties = {
       backgroundImage: `url(/boards/${theme.image})`,
     };
-    return <div className="mini-board mini-board-texture" style={style} />;
+    return <div className={`${boardClass} mini-board-texture`} style={style} />;
   }
   const cells = [];
   for (let row = 0; row < 2; row++) {
@@ -155,15 +157,16 @@ function ThemePreview({ theme }: { theme: BoardTheme }) {
       );
     }
   }
-  return <div className="mini-board">{cells}</div>;
+  return <div className={boardClass}>{cells}</div>;
 }
 
 const PIECE_PREVIEW_TOP = ['r', 'n', 'b', 'q'];
 const PIECE_PREVIEW_BOTTOM = ['P', 'N', 'B', 'K'];
 
-function PiecePreview({ style }: { style: PieceStyle }) {
+function PiecePreview({ style, large = false }: { style: PieceStyle; large?: boolean }) {
   const cells = [];
   const rows = [PIECE_PREVIEW_TOP, PIECE_PREVIEW_BOTTOM];
+  const pieceSize = large ? 30.96 : 20.64;
   for (let row = 0; row < 2; row++) {
     for (let col = 0; col < 4; col++) {
       const light = (row + col) % 2 === 0;
@@ -173,12 +176,12 @@ function PiecePreview({ style }: { style: PieceStyle }) {
           className="mini-cell mini-cell-piece"
           style={{ backgroundColor: light ? '#EBECD0' : '#739552' }}
         >
-          <PieceImg symbol={rows[row][col]} styleId={style.id} size={20.64} className="mini-piece" />
+          <PieceImg symbol={rows[row][col]} styleId={style.id} size={pieceSize} className="mini-piece" />
         </div>,
       );
     }
   }
-  return <div className="mini-board">{cells}</div>;
+  return <div className={`mini-board${large ? ' mini-board-lg' : ''}`}>{cells}</div>;
 }
 
 function UiThemePreview({ theme, accentColor }: { theme: UiThemeOption; accentColor: string }) {
@@ -220,7 +223,20 @@ interface SettingsDialogProps {
   onPreviewAccent: (id: string) => void;
   onCancel: () => void;
   onSave: (next: AppSettings) => void;
+  onNotify: (text: string) => void;
 }
+
+const ISSUES_URL = 'https://github.com/Frog1851/GambitChess/issues/new';
+const DISCORD_TAG = 'froggy10287';
+const CLOSE_ANIM_MS = 200;
+
+type SettingsTab = 'app' | 'board' | 'pieces';
+
+const SETTINGS_TABS: { id: SettingsTab; label: string }[] = [
+  { id: 'app', label: 'Скин приложения' },
+  { id: 'board', label: 'Скин доски' },
+  { id: 'pieces', label: 'Скин фигур' },
+];
 
 export function SettingsDialog({
   settings,
@@ -230,6 +246,7 @@ export function SettingsDialog({
   onPreviewAccent,
   onCancel,
   onSave,
+  onNotify,
 }: SettingsDialogProps) {
   const cpuMax = Math.max(1, Math.min(32, navigator.hardwareConcurrency || 2));
   const [enginePath, setEnginePath] = useState(settings.enginePath || '');
@@ -244,18 +261,64 @@ export function SettingsDialog({
   const [sound, setSound] = useState(settings.sound);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [tab, setTab] = useState<SettingsTab>('app');
+  const [tabDir, setTabDir] = useState(1);
+  const [closing, setClosing] = useState(false);
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const closingRef = useRef(false);
+  const closeTimerRef = useRef<number | null>(null);
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
+
+  const beginClose = (after: () => void) => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    setClosing(true);
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    closeTimerRef.current = window.setTimeout(
+      () => {
+        closeTimerRef.current = null;
+        after();
+      },
+      reduced ? 0 : CLOSE_ANIM_MS,
+    );
+  };
+
+  const requestCancel = () => beginClose(() => onCancelRef.current());
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onCancel();
+        requestCancel();
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [onCancel]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const tabIndex = Math.max(0, SETTINGS_TABS.findIndex((t) => t.id === tab));
+
+  const switchTab = (next: SettingsTab) => {
+    if (next === tab) return;
+    const from = SETTINGS_TABS.findIndex((t) => t.id === tab);
+    const to = SETTINGS_TABS.findIndex((t) => t.id === next);
+    setTabDir(to >= from ? 1 : -1);
+    setTab(next);
+    scrollRef.current?.scrollTo({ top: 0 });
+  };
 
   const selectTheme = (id: string) => {
     if (id === themeId) return;
@@ -312,7 +375,7 @@ export function SettingsDialog({
   };
 
   const tryAccept = async () => {
-    if (saving) return;
+    if (saving || closingRef.current) return;
     const pathText = enginePath.trim().replace(/^"+|"+$/g, '');
     if (!pathText) {
       setError('Укажите путь к Stockfish — без движка анализ и игра недоступны.');
@@ -330,193 +393,303 @@ export function SettingsDialog({
       setError(`Файл не найден: ${pathText}`);
       return;
     }
-    onSave({
-      ...settings,
-      enginePath: pathText,
-      threads: Math.max(1, Math.min(cpuMax, threads)),
-      hashMb: Math.max(16, Math.min(2048, hashMb)),
-      depth: Math.max(10, Math.min(20, depth)),
-      arrows,
-      sound,
-      boardTheme: themeId,
-      pieceStyle,
-      uiTheme,
-      accent,
+    beginClose(() => {
+      onSave({
+        ...settings,
+        enginePath: pathText,
+        threads: Math.max(1, Math.min(cpuMax, threads)),
+        hashMb: Math.max(16, Math.min(2048, hashMb)),
+        depth: Math.max(10, Math.min(20, depth)),
+        arrows,
+        sound,
+        boardTheme: themeId,
+        pieceStyle,
+        uiTheme,
+        accent,
+      });
     });
   };
 
+  const openIssues = async () => {
+    try {
+      await openUrl(ISSUES_URL);
+    } catch {
+      try {
+        window.open(ISSUES_URL, '_blank', 'noopener,noreferrer');
+      } catch {
+        /* внешний браузер недоступен */
+      }
+    }
+  };
+
+  const copyDiscordTag = async () => {
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(DISCORD_TAG);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const area = document.createElement('textarea');
+        area.value = DISCORD_TAG;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        area.style.pointerEvents = 'none';
+        document.body.appendChild(area);
+        area.select();
+        copied = document.execCommand('copy');
+        area.remove();
+      } catch {
+        /* буфер обмена недоступен */
+      }
+    }
+    onNotify('Тег Discord скопирован!');
+  };
+
   return (
-    <div className="modal-backdrop">
-      <div className="dialog settings-dialog" role="dialog" aria-modal="true">
-        <div className="dialog-scroll">
-          <div className="settings-content">
-            <div className="dialog-title">Настройки</div>
-            <div className="dialog-subtitle">
-              Движок Stockfish, глубина анализа, тема доски, стиль фигур, тема интерфейса, звук и подсказки на доске.
-            </div>
+    <div
+      className={`modal-backdrop settings-backdrop${closing ? ' is-closing' : ''}`}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) requestCancel();
+      }}
+    >
+      <div className="dialog settings-dialog" role="dialog" aria-modal="true" aria-label="Настройки">
+        <div className="settings-head">
+          <div className="dialog-title">Настройки</div>
+          <button
+            type="button"
+            className="icon-btn settings-close-btn"
+            aria-label="Закрыть настройки"
+            title="Закрыть"
+            onClick={requestCancel}
+          >
+            ✕
+          </button>
+        </div>
 
-            {/* --- Движок --- */}
-            <div className="settings-section">ДВИЖОК STOCKFISH</div>
-            <div className="section-label">Путь к исполняемому файлу</div>
-            <div className="path-row">
-              <input
-                className="text-input"
-                value={enginePath}
-                placeholder="engine/stockfish.exe"
-                spellCheck={false}
-                onChange={(e) => setEnginePath(e.target.value)}
-              />
-              <button type="button" className="btn-secondary" onClick={browse}>
-                Обзор…
-              </button>
-            </div>
-            <div className="hint">
-              Подключение идёт по протоколу UCI. После смены пути или ресурсов движок перезапустится.
-            </div>
-
-            <div className="slider-block">
-              <div className="slider-head">
-                <span className="section-label">Потоки анализа</span>
-                <span className="slider-value">{threads}</span>
-              </div>
-              <GSlider min={1} max={cpuMax} step={1} value={threads} onChange={setThreads} />
-              <div className="slider-ends">
-                <span>1</span>
-                <span>{cpuMax}</span>
-              </div>
-            </div>
-
-            <div className="slider-block">
-              <div className="slider-head">
-                <span className="section-label">Хеш-таблица</span>
-                <span className="slider-value">{hashMb} МБ</span>
-              </div>
-              <GSlider min={16} max={2048} step={16} value={hashMb} onChange={setHashMb} />
-              <div className="slider-ends">
-                <span>16 МБ</span>
-                <span>2048 МБ</span>
-              </div>
-            </div>
-
-            {/* --- Анализ --- */}
-            <div className="settings-section">АНАЛИЗ И ИНТЕРФЕЙС</div>
-            <div className="slider-block">
-              <div className="slider-head">
-                <span className="section-label">Глубина анализа</span>
-                <span className="slider-value">глубина {depth}</span>
-              </div>
-              <GSlider min={10} max={20} step={1} value={depth} onChange={setDepth} />
-              <div className="slider-ends">
-                <span>10</span>
-                <span>20</span>
-              </div>
-            </div>
-            <div className="hint">
-              14 — хороший баланс скорости и точности. Глубина 18+ даёт более тонкую оценку, но разбор
-              партии занимает больше времени.
-            </div>
-
-            {/* --- Доска --- */}
-            <div className="settings-section">ДОСКА</div>
-            <div className="options-grid">
-              {BOARD_THEMES.map((theme) => (
-                <button
-                  key={theme.id}
-                  type="button"
-                  className={`option-card${theme.id === themeId ? ' selected' : ''}`}
-                  title={`Тема доски «${theme.title}»`}
-                  onClick={() => selectTheme(theme.id)}
-                >
-                  <div className="option-preview">
-                    <ThemePreview theme={theme} />
-                  </div>
-                  <div className="option-title">{theme.title}</div>
-                </button>
-              ))}
-            </div>
-            <div className="hint">Тема применяется сразу при выборе и сохраняется для следующих запусков.</div>
-
-            <div className="section-label">Стиль фигур</div>
-            <div className="options-grid">
-              {PIECE_STYLES.map((style) => (
-                <button
-                  key={style.id}
-                  type="button"
-                  className={`option-card${style.id === pieceStyle ? ' selected' : ''}`}
-                  title={`Стиль фигур «${style.title}»`}
-                  onClick={() => selectPiece(style.id)}
-                >
-                  <div className="option-preview">
-                    <PiecePreview style={style} />
-                  </div>
-                  <div className="option-title">{style.title}</div>
-                </button>
-              ))}
-            </div>
-            <div className="hint">Скин фигур применяется сразу при выборе и сохраняется для следующих запусков.</div>
-
-            {/* --- Тема интерфейса --- */}
-            <div className="settings-section">ТЕМА ИНТЕРФЕЙСА</div>
-            <div className="section-label">Тема окна</div>
-            <div className="options-grid options-grid-4">
-              {UI_THEMES.map((ui) => (
-                <button
-                  key={ui.id}
-                  type="button"
-                  className={`option-card${ui.id === uiTheme ? ' selected' : ''}`}
-                  title={`Тема интерфейса «${ui.title}»`}
-                  onClick={() => selectUiTheme(ui.id)}
-                >
-                  <div className="option-preview">
-                    <UiThemePreview
-                      theme={ui}
-                      accentColor={
-                        (ACCENT_COLORS.find((a) => a.id === accent) || ACCENT_COLORS[0]).color
-                      }
-                    />
-                  </div>
-                  <div className="option-title">{ui.title}</div>
-                </button>
-              ))}
-            </div>
-            <div className="section-label">Акцентный цвет кнопок и выделений</div>
-            <div className="accent-row">
-              {ACCENT_COLORS.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={`accent-swatch${item.id === accent ? ' selected' : ''}`}
-                  title={`Акцент «${item.title}»`}
-                  onClick={() => selectAccent(item.id)}
-                >
-                  <span className="accent-dot" style={{ backgroundColor: item.color }} />
-                  <span>{item.title}</span>
-                </button>
-              ))}
-            </div>
-            <div className="hint">Тема окна и акцент применяются сразу при выборе и сохраняются для следующих запусков.</div>
-
-            <button type="button" className="check-row" onClick={() => setArrows((v) => !v)}>
-              <span className={`checkbox${arrows ? ' checked' : ''}`}>
-                {arrows && <img src="/assets/icons/check.png" alt="" draggable={false} />}
-              </span>
-              <span>Показывать стрелки лучших ходов на доске</span>
+        <div
+          className="settings-tabs"
+          role="tablist"
+          aria-label="Разделы настроек"
+          style={{ '--tab-index': tabIndex } as CSSProperties}
+        >
+          <span className="settings-tabs-indicator" aria-hidden="true" />
+          {SETTINGS_TABS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.id}
+              className={`settings-tab${tab === item.id ? ' active' : ''}`}
+              onClick={() => switchTab(item.id)}
+            >
+              {item.label}
             </button>
-            <button type="button" className="check-row" onClick={() => setSound((v) => !v)}>
-              <span className={`checkbox${sound ? ' checked' : ''}`}>
-                {sound && <img src="/assets/icons/check.png" alt="" draggable={false} />}
-              </span>
-              <span>Звуки ходов и взятий</span>
+          ))}
+        </div>
+
+        <div className="dialog-scroll settings-tab-scroll" ref={scrollRef}>
+          <div
+            key={tab}
+            className="settings-content settings-tab-pane"
+            role="tabpanel"
+            style={{ '--tab-shift': `${tabDir * 12}px` } as CSSProperties}
+          >
+            {tab === 'app' && (
+              <>
+                <div className="settings-section">ТЕМА ИНТЕРФЕЙСА</div>
+                <div className="section-label">Тема окна</div>
+                <div className="options-grid options-grid-4">
+                  {UI_THEMES.map((ui) => (
+                    <button
+                      key={ui.id}
+                      type="button"
+                      className={`option-card${ui.id === uiTheme ? ' selected' : ''}`}
+                      title={`Тема интерфейса «${ui.title}»`}
+                      onClick={() => selectUiTheme(ui.id)}
+                    >
+                      <div className="option-preview">
+                        <UiThemePreview
+                          theme={ui}
+                          accentColor={
+                            (ACCENT_COLORS.find((a) => a.id === accent) || ACCENT_COLORS[0]).color
+                          }
+                        />
+                      </div>
+                      <div className="option-title">{ui.title}</div>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="section-label">Акцентный цвет кнопок и выделений</div>
+                <div className="accent-row">
+                  {ACCENT_COLORS.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`accent-swatch${item.id === accent ? ' selected' : ''}`}
+                      title={`Акцент «${item.title}»`}
+                      onClick={() => selectAccent(item.id)}
+                    >
+                      <span className="accent-dot" style={{ backgroundColor: item.color }} />
+                      <span>{item.title}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="hint">
+                  Тема окна и акцент применяются сразу при выборе и сохраняются для следующих запусков.
+                </div>
+
+                <div className="settings-section">ОБЩИЕ ПАРАМЕТРЫ</div>
+                <button type="button" className="check-row" onClick={() => setArrows((v) => !v)}>
+                  <span className={`checkbox${arrows ? ' checked' : ''}`}>
+                    {arrows && <img src="/assets/icons/check.png" alt="" draggable={false} />}
+                  </span>
+                  <span>Показывать стрелки лучших ходов на доске</span>
+                </button>
+                <button type="button" className="check-row" onClick={() => setSound((v) => !v)}>
+                  <span className={`checkbox${sound ? ' checked' : ''}`}>
+                    {sound && <img src="/assets/icons/check.png" alt="" draggable={false} />}
+                  </span>
+                  <span>Звуки ходов и взятий</span>
+                </button>
+
+                <div className="settings-section">ДВИЖОК STOCKFISH</div>
+                <div className="section-label">Путь к исполняемому файлу</div>
+                <div className="path-row">
+                  <input
+                    className="text-input"
+                    value={enginePath}
+                    placeholder="engine/stockfish.exe"
+                    spellCheck={false}
+                    onChange={(e) => setEnginePath(e.target.value)}
+                  />
+                  <button type="button" className="btn-secondary" onClick={browse}>
+                    Обзор…
+                  </button>
+                </div>
+                <div className="hint">
+                  Подключение идёт по протоколу UCI. После смены пути или ресурсов движок перезапустится.
+                </div>
+
+                <div className="slider-block">
+                  <div className="slider-head">
+                    <span className="section-label">Потоки анализа</span>
+                    <span className="slider-value">{threads}</span>
+                  </div>
+                  <GSlider min={1} max={cpuMax} step={1} value={threads} onChange={setThreads} />
+                  <div className="slider-ends">
+                    <span>1</span>
+                    <span>{cpuMax}</span>
+                  </div>
+                </div>
+
+                <div className="slider-block">
+                  <div className="slider-head">
+                    <span className="section-label">Хеш-таблица</span>
+                    <span className="slider-value">{hashMb} МБ</span>
+                  </div>
+                  <GSlider min={16} max={2048} step={16} value={hashMb} onChange={setHashMb} />
+                  <div className="slider-ends">
+                    <span>16 МБ</span>
+                    <span>2048 МБ</span>
+                  </div>
+                </div>
+
+                <div className="settings-section">АНАЛИЗ</div>
+                <div className="slider-block">
+                  <div className="slider-head">
+                    <span className="section-label">Глубина анализа</span>
+                    <span className="slider-value">глубина {depth}</span>
+                  </div>
+                  <GSlider min={10} max={20} step={1} value={depth} onChange={setDepth} />
+                  <div className="slider-ends">
+                    <span>10</span>
+                    <span>20</span>
+                  </div>
+                </div>
+                <div className="hint">
+                  14 — хороший баланс скорости и точности. Глубина 18+ даёт более тонкую оценку, но разбор
+                  партии занимает больше времени.
+                </div>
+              </>
+            )}
+
+            {tab === 'board' && (
+              <>
+                <div className="settings-section">ТЕКСТУРА ДОСКИ · {BOARD_THEMES.length}</div>
+                <div className="hint">
+                  Тема применяется сразу при выборе и сохраняется для следующих запусков.
+                </div>
+                <div className="options-grid options-grid-skin">
+                  {BOARD_THEMES.map((theme) => (
+                    <button
+                      key={theme.id}
+                      type="button"
+                      className={`option-card option-card-lg${theme.id === themeId ? ' selected' : ''}`}
+                      title={`Тема доски «${theme.title}»`}
+                      onClick={() => selectTheme(theme.id)}
+                    >
+                      <div className="option-preview">
+                        <ThemePreview theme={theme} large />
+                      </div>
+                      <div className="option-title">{theme.title}</div>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+
+            {tab === 'pieces' && (
+              <>
+                <div className="settings-section">НАБОР ФИГУР · {PIECE_STYLES.length}</div>
+                <div className="hint">
+                  Скин фигур применяется сразу при выборе и сохраняется для следующих запусков.
+                </div>
+                <div className="options-grid options-grid-skin">
+                  {PIECE_STYLES.map((style) => (
+                    <button
+                      key={style.id}
+                      type="button"
+                      className={`option-card option-card-lg${style.id === pieceStyle ? ' selected' : ''}`}
+                      title={`Стиль фигур «${style.title}»`}
+                      onClick={() => selectPiece(style.id)}
+                    >
+                      <div className="option-preview">
+                        <PiecePreview style={style} large />
+                      </div>
+                      <div className="option-title">{style.title}</div>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="settings-feedback">
+          <div className="settings-feedback-text">Нашли баг или есть идея? Сообщите автору:</div>
+          <div className="settings-feedback-actions">
+            <button type="button" className="btn-secondary settings-feedback-btn" onClick={openIssues}>
+              GitHub Issues
+            </button>
+            <button type="button" className="btn-secondary settings-feedback-btn" onClick={copyDiscordTag}>
+              Discord: {DISCORD_TAG}
             </button>
           </div>
         </div>
 
         {error && <div className="error-label">{error}</div>}
         <div className="dialog-footer">
-          <button type="button" className="btn-secondary" onClick={onCancel}>
+          <button type="button" className="btn-secondary" onClick={requestCancel}>
             Отмена
           </button>
-          <button type="button" className="btn-primary" onClick={tryAccept}>
+          <button type="button" className="btn-primary" onClick={tryAccept} disabled={saving}>
             Сохранить
           </button>
         </div>

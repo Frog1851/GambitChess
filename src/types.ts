@@ -1,5 +1,7 @@
 export type Color = 'w' | 'b';
 
+export type AppMode = 'play' | 'review' | 'puzzles' | 'learn';
+
 export type CategoryKey = 'brilliant' | 'best' | 'excellent' | 'inaccuracy' | 'mistake' | 'blunder';
 
 export interface AnalysisLine {
@@ -110,6 +112,12 @@ export interface AppSettings {
   timeControl: string;
   uiTheme: string;
   accent: string;
+  /** Прогресс режима «Задачи». */
+  puzzleRating: number;
+  puzzleStreak: number;
+  solvedPuzzles: string[];
+  /** Прогресс режима «Обучение»: ID пройденных уроков. */
+  lessonsCompleted: string[];
 }
 
 export interface EngineInfo {

@@ -1,6 +1,9 @@
+import { useLayoutEffect, useRef, useState } from 'react';
+import type { AppMode } from '../types';
+
 interface HeaderProps {
-  mode: 'play' | 'review';
-  onModeChange: (mode: 'play' | 'review') => void;
+  mode: AppMode;
+  onModeChange: (mode: AppMode) => void;
   engineText: string;
   engineColor: string;
   engineTip: string;
@@ -25,6 +28,44 @@ export function Header({
   onToggleSidebar,
   onOpenSettings,
 }: HeaderProps) {
+  const switchRef = useRef<HTMLDivElement>(null);
+  const buttonRefs = useRef<Partial<Record<AppMode, HTMLButtonElement | null>>>({});
+  const [indicator, setIndicator] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const box = switchRef.current;
+    if (!box) return;
+    let alive = true;
+    const update = () => {
+      if (!alive) return;
+      const active = buttonRefs.current[mode];
+      if (!active || !box) return;
+      const boxRect = box.getBoundingClientRect();
+      const rect = active.getBoundingClientRect();
+      const x = rect.left - boxRect.left - box.clientLeft;
+      const y = rect.top - boxRect.top - box.clientTop;
+      const w = rect.width;
+      const h = rect.height;
+      setIndicator((prev) =>
+        prev && Math.abs(prev.x - x) < 0.1 && Math.abs(prev.y - y) < 0.1 && Math.abs(prev.w - w) < 0.1 && Math.abs(prev.h - h) < 0.1
+          ? prev
+          : { x, y, w, h },
+      );
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(box);
+    const active = buttonRefs.current[mode];
+    if (active) observer.observe(active);
+    window.addEventListener('resize', update);
+    document.fonts?.ready.then(update).catch(() => {});
+    return () => {
+      alive = false;
+      observer.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, [mode]);
+
   return (
     <header className="app-header">
       <div className="brand">
@@ -35,9 +76,23 @@ export function Header({
         </div>
       </div>
       <div className="header-spacer" />
-      <div className="mode-switch" role="tablist">
+      <div className="mode-switch" role="tablist" ref={switchRef}>
+        {indicator && (
+          <span
+            className="mode-indicator"
+            aria-hidden="true"
+            style={{
+              transform: `translate3d(${indicator.x}px, ${indicator.y}px, 0)`,
+              width: `${indicator.w}px`,
+              height: `${indicator.h}px`,
+            }}
+          />
+        )}
         <button
           type="button"
+          role="tab"
+          aria-selected={mode === 'play'}
+          ref={(node) => { buttonRefs.current.play = node; }}
           className={`mode-btn${mode === 'play' ? ' active' : ''}`}
           onClick={() => onModeChange('play')}
         >
@@ -45,10 +100,33 @@ export function Header({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={mode === 'review'}
+          ref={(node) => { buttonRefs.current.review = node; }}
           className={`mode-btn${mode === 'review' ? ' active' : ''}`}
           onClick={() => onModeChange('review')}
         >
           Разбор партии
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'puzzles'}
+          ref={(node) => { buttonRefs.current.puzzles = node; }}
+          className={`mode-btn${mode === 'puzzles' ? ' active' : ''}`}
+          onClick={() => onModeChange('puzzles')}
+        >
+          Задачи
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'learn'}
+          ref={(node) => { buttonRefs.current.learn = node; }}
+          className={`mode-btn${mode === 'learn' ? ' active' : ''}`}
+          onClick={() => onModeChange('learn')}
+        >
+          Обучение
         </button>
       </div>
       <div className="header-spacer" />

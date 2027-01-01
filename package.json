@@ -1,7 +1,7 @@
 {
   "name": "gambitchess",
   "private": true,
-  "version": "2.1.0",
+  "version": "3.0.0",
   "description": "GambitChess — шахматы со Stockfish",
   "type": "module",
   "scripts": {
@@ -13,6 +13,7 @@
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-opener": "^2.7.3",
     "chess.js": "^1.4.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

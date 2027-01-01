@@ -10,6 +10,7 @@ import {
 import { Chess, type Move } from 'chess.js';
 import type {
   AnalysisResult,
+  AppMode,
   AppSettings,
   Arrow,
   BannerAction,
@@ -70,6 +71,8 @@ import {
   sessionPositions,
 } from './lib/session';
 import { SoundManager } from './lib/sound';
+import { PUZZLES, type Puzzle } from './lib/puzzles';
+import { LESSONS, lessonIdOfTask, type LearnTask } from './lib/lessons';
 import {
   api,
   subscribeEngineEvents,
@@ -89,9 +92,11 @@ import {
 import { LinesCard, type LinesView } from './components/LinesCard';
 import { MovesCard } from './components/MovesCard';
 import { BoardArea } from './components/BoardArea';
-import type { BoardHandle } from './components/Board';
+import type { BoardHandle, PositionStatus } from './components/Board';
 import { PgnDialog, SettingsDialog } from './components/Dialogs';
 import { Toast, type ToastKind, type ToastState } from './components/Toast';
+import { PuzzlesPanel, type PuzzleStatus } from './components/PuzzlesPanel';
+import { LearnPanel, type LearnTaskStatus } from './components/LearnPanel';
 
 const LIVE_TIME_LIMIT = 1.8;
 const NAV_TIME_LIMIT = 1.2;
@@ -105,6 +110,12 @@ const MOVES_INTRO_OFFSET = 36;
 const EASE_OUT_CUBIC = 'cubic-bezier(0.215, 0.61, 0.355, 1)';
 const EXIT_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
 const BOARD_ANIMATION_GUARD_MS = 220;
+const PUZZLE_WRONG_PENALTY = 5;
+const PUZZLE_MIN_RATING = 400;
+const PUZZLE_MAX_RATING = 3000;
+const PUZZLE_OPPONENT_DELAY_MS = 420;
+const MODE_SWITCH_ANIM_MS = 240;
+const MODE_SWITCH_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
 
 const PIECE_VALUES: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
 
@@ -122,7 +133,118 @@ const DEFAULT_SETTINGS: AppSettings = {
   timeControl: 'none',
   uiTheme: 'dark',
   accent: 'green',
+  puzzleRating: 1000,
+  puzzleStreak: 0,
+  solvedPuzzles: [],
+  lessonsCompleted: [],
 };
+
+interface PuzzleRuntime {
+  order: number[];
+  pos: number;
+  step: number;
+  status: PuzzleStatus;
+  hintShown: boolean;
+  penalized: boolean;
+  lastGain: number | null;
+  board: Chess;
+  lastMove: [string, string] | null;
+  playerColor: Color;
+  wrongRecord: MoveRecord | null;
+  wrongPrevLastMove: [string, string] | null;
+}
+
+interface LearnRuntime {
+  lessonIndex: number;
+  taskIndex: number;
+  status: LearnTaskStatus;
+  board: Chess;
+  lastMove: [string, string] | null;
+  doneTasks: Set<string>;
+  /** После расстановки нужно автоматически выполнить ход из task.autoMove. */
+  autoMovePending: boolean;
+  /** Автоход уже сделан, ждём завершения анимации перед показом подсказки. */
+  hintRevealPending: boolean;
+}
+
+function trainingOrder(): number[] {
+  return PUZZLES.map((_, i) => i).sort(
+    (a, b) => PUZZLES[a].rating - PUZZLES[b].rating || PUZZLES[a].id.localeCompare(PUZZLES[b].id),
+  );
+}
+
+function makePuzzleRuntime(order: number[], pos: number): PuzzleRuntime {
+  const puzzle = PUZZLES[order[pos]];
+  const board = new Chess(puzzle.fen);
+  return {
+    order,
+    pos,
+    step: 0,
+    status: 'solving',
+    hintShown: false,
+    penalized: false,
+    lastGain: null,
+    board,
+    lastMove: null,
+    playerColor: board.turn() as Color,
+    wrongRecord: null,
+    wrongPrevLastMove: null,
+  };
+}
+
+function makeLearnRuntime(lessonIndex: number, taskIndex: number, doneTasks = new Set<string>()): LearnRuntime {
+  const lesson = LESSONS[lessonIndex];
+  const task = lesson.tasks[taskIndex];
+  return {
+    lessonIndex,
+    taskIndex,
+    status: 'solving',
+    board: new Chess(task.fen),
+    lastMove: null,
+    doneTasks,
+    autoMovePending: !!task.autoMove,
+    hintRevealPending: false,
+  };
+}
+
+function learnPositionStatus(board: Chess): PositionStatus | null {
+  if (board.isCheckmate()) return 'checkmate';
+  if (board.isStalemate()) return 'stalemate';
+  if (board.isCheck()) return 'check';
+  return null;
+}
+
+function expectedMoveOf(
+  fen: string,
+  san: string,
+): { from: string; to: string; promotion?: string } | null {
+  try {
+    const board = new Chess(fen);
+    const mv = board.move(san);
+    if (!mv) return null;
+    return { from: mv.from, to: mv.to, ...(mv.promotion ? { promotion: mv.promotion } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+function findLegalMove(
+  board: Chess,
+  move: { from: string; to: string; promotion?: string },
+): Move | null {
+  try {
+    return (
+      (board.moves({ verbose: true }) as Move[]).find(
+        (m) =>
+          m.from === move.from &&
+          m.to === move.to &&
+          (m.promotion || undefined) === (move.promotion || undefined),
+      ) ?? null
+    );
+  } catch {
+    return null;
+  }
+}
 
 function applyUiAppearance(themeId: string, accentId: string) {
   const root = document.documentElement;
@@ -232,8 +354,8 @@ export default function App() {
   const readyRef = useRef(false);
   const [phase, setPhaseState] = useState<Phase>('start');
   const phaseRef = useRef<Phase>('start');
-  const [mode, setModeState] = useState<'play' | 'review'>('play');
-  const modeRef = useRef<'play' | 'review'>('play');
+  const [mode, setModeState] = useState<AppMode>('play');
+  const modeRef = useRef<AppMode>('play');
   const [sidebarVisible, setSidebarVisible] = useState(true);
   const sidebarVisibleRef = useRef(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -263,6 +385,12 @@ export default function App() {
   const playChessRef = useRef<Chess>(new Chess());
   const reviewRef = useRef<ReviewSession>(newReviewSession());
   const orientationRef = useRef<Color>('w');
+  const baseOrientationRef = useRef<Color>('w');
+  const puzzleRef = useRef<PuzzleRuntime | null>(null);
+  const learnRef = useRef<LearnRuntime | null>(null);
+  const puzzleTimerRef = useRef<number | null>(null);
+  const trainingSoundTimerRef = useRef<number | null>(null);
+  const learnAutoTimerRef = useRef<number | null>(null);
   const cacheRef = useRef<Map<string, AnalysisResult>>(new Map());
   const failedFensRef = useRef<Set<string>>(new Set());
   const lastPgnTextRef = useRef('');
@@ -318,7 +446,7 @@ export default function App() {
     setPhaseState(p);
   }
 
-  function setModeBoth(m: 'play' | 'review') {
+  function setModeBoth(m: AppMode) {
     modeRef.current = m;
     setModeState(m);
   }
@@ -353,6 +481,12 @@ export default function App() {
     if (modeRef.current === 'review') {
       return reviewRef.current.loaded ? reviewBoardAt() : new Chess();
     }
+    if (modeRef.current === 'puzzles') {
+      return puzzleRef.current?.board ?? new Chess();
+    }
+    if (modeRef.current === 'learn') {
+      return learnRef.current?.board ?? new Chess();
+    }
     return playBoard();
   }
 
@@ -360,12 +494,19 @@ export default function App() {
     if (modeRef.current === 'review') {
       return reviewRef.current.loaded ? reviewFenAt() : START_FEN;
     }
+    if (modeRef.current === 'puzzles') {
+      return puzzleRef.current?.board.fen() ?? START_FEN;
+    }
+    if (modeRef.current === 'learn') {
+      return learnRef.current?.board.fen() ?? START_FEN;
+    }
     return playBoard().fen();
   }
 
   function hintsVisible(): boolean {
     if (modeRef.current === 'review') return true;
-    return !!playRef.current.over;
+    if (modeRef.current === 'play') return !!playRef.current.over;
+    return false;
   }
 
   function currentBadgeRecord(): MoveRecord | null {
@@ -373,6 +514,7 @@ export default function App() {
       const recs = playRef.current.records;
       return recs.length ? recs[recs.length - 1] : null;
     }
+    if (modeRef.current !== 'review') return null;
     if (!reviewRef.current.loaded) return null;
     const idx = reviewRef.current.index;
     const recs = reviewRef.current.records;
@@ -389,8 +531,53 @@ export default function App() {
       pendingBoardSyncRef.current = { animate, setupAnimation };
       return;
     }
+    if (modeRef.current === 'puzzles') {
+      const st = puzzleRef.current;
+      board.setMoveBadge(null, null);
+      board.setPositionStatus(null);
+      if (!st) {
+        board.setBoard(START_FEN, null, false, orientationRef.current, '', '', animate, setupAnimation);
+        return;
+      }
+      const interactive = st.status === 'solving' && st.board.turn() === st.playerColor;
+      board.setBoard(
+        st.board.fen(),
+        st.lastMove,
+        interactive,
+        orientationRef.current,
+        '',
+        '',
+        animate,
+        setupAnimation,
+      );
+      return;
+    }
+    if (modeRef.current === 'learn') {
+      const st = learnRef.current;
+      board.setMoveBadge(null, null);
+      if (!st) {
+        board.setPositionStatus(null);
+        board.setBoard(START_FEN, null, false, orientationRef.current, '', '', animate, setupAnimation);
+        return;
+      }
+      const interactive = st.status === 'solving' && !st.autoMovePending && !st.hintRevealPending;
+      board.setBoard(
+        st.board.fen(),
+        st.lastMove,
+        interactive,
+        orientationRef.current,
+        '',
+        '',
+        animate,
+        setupAnimation,
+      );
+      // Статус ставим после setBoard, чтобы плашка знала актуальные позицию и ориентацию.
+      board.setPositionStatus(learnPositionStatus(st.board));
+      return;
+    }
     if (modeRef.current === 'review' && !reviewRef.current.loaded) {
       board.setMoveBadge(null, null);
+      board.setPositionStatus(null);
       board.setBoard(
         START_FEN,
         null,
@@ -417,6 +604,7 @@ export default function App() {
         !undoAnimatingRef.current &&
         playStateRef.current !== 'failed';
       applyMoveBadge();
+      board.setPositionStatus(null);
       board.setBoard(b.fen(), last, interactive, orientationRef.current, '', '', animate, setupAnimation);
     } else {
       const review = reviewRef.current;
@@ -425,6 +613,7 @@ export default function App() {
       const last: [string, string] | null =
         idx >= 1 && idx <= recs.length ? [recs[idx - 1].from, recs[idx - 1].to] : null;
       applyMoveBadge();
+      board.setPositionStatus(null);
       // Доска сама валидирует FEN через new Chess(fen) — без переигровки истории.
       board.setBoard(reviewFenAt(), last, false, orientationRef.current, '', '', animate);
     }
@@ -447,10 +636,30 @@ export default function App() {
   }
 
   function computeArrows(): Arrow[] {
+    if (!settingsRef.current.arrows) return [];
+    if (modeRef.current === 'puzzles') {
+      const st = puzzleRef.current;
+      const puzzle = currentPuzzle();
+      if (!st || !puzzle || !st.hintShown || st.status === 'solved') return [];
+      if (st.step >= puzzle.solution.length) return [];
+      const expected = expectedMoveOf(st.board.fen(), puzzle.solution[st.step]);
+      return expected ? [{ from: expected.from, to: expected.to, kind: 'best' }] : [];
+    }
+    if (modeRef.current === 'learn') {
+      const lst = learnRef.current;
+      if (!lst || lst.status === 'solved' || lst.autoMovePending || lst.hintRevealPending) return [];
+      const task = currentLearnTask();
+      if (!task?.hintArrows?.length) return [];
+      return task.hintArrows.map((a, i) => ({
+        from: a.from,
+        to: a.to,
+        kind: i === 0 ? 'best' : 'second',
+      }));
+    }
     const showHints = hintsVisible();
     const emptyReview = modeRef.current === 'review' && !reviewRef.current.loaded;
     const result = computeCurrentResult();
-    if (showHints && settingsRef.current.arrows && result && !emptyReview) {
+    if (showHints && result && !emptyReview) {
       return analysisArrows(result);
     }
     return [];
@@ -588,6 +797,7 @@ export default function App() {
 
   function neededFens(): string[] {
     const fens: string[] = [];
+    if (modeRef.current !== 'play' && modeRef.current !== 'review') return [];
     if (modeRef.current === 'play') {
       fens.push(playBoard().fen());
       for (let i = playRef.current.records.length - 1; i >= 0; i--) {
@@ -623,11 +833,513 @@ export default function App() {
   }
 
   function requestLive(kind: 'live' | 'nav' = 'live') {
+    if (modeRef.current !== 'play' && modeRef.current !== 'review') return;
     if (analysisStateRef.current !== 'ready') return;
     const fens = neededFens();
     if (!fens.length) return;
     const limit = kind === 'nav' ? NAV_TIME_LIMIT : LIVE_TIME_LIMIT;
     api.analyzeLive(fens, settingsRef.current.depth, limit, 'live').catch(() => {});
+  }
+
+  // ======================================================================
+  // Режимы «Задачи» и «Обучение»
+  // ======================================================================
+  function persistProgress(patch: Partial<AppSettings>) {
+    settingsRef.current = { ...settingsRef.current, ...patch };
+    scheduleSave();
+  }
+
+  function currentPuzzle(): Puzzle | null {
+    const st = puzzleRef.current;
+    if (!st) return null;
+    return PUZZLES[st.order[st.pos]] ?? null;
+  }
+
+  function currentLearnTask(): LearnTask | null {
+    const st = learnRef.current;
+    if (!st) return null;
+    return LESSONS[st.lessonIndex]?.tasks[st.taskIndex] ?? null;
+  }
+
+  function clearPuzzleTimer() {
+    if (puzzleTimerRef.current !== null) {
+      window.clearTimeout(puzzleTimerRef.current);
+      puzzleTimerRef.current = null;
+    }
+  }
+
+  function clearTrainingSoundTimer() {
+    if (trainingSoundTimerRef.current !== null) {
+      window.clearTimeout(trainingSoundTimerRef.current);
+      trainingSoundTimerRef.current = null;
+    }
+  }
+
+  function clearLearnAutoTimer() {
+    if (learnAutoTimerRef.current !== null) {
+      window.clearTimeout(learnAutoTimerRef.current);
+      learnAutoTimerRef.current = null;
+    }
+  }
+
+  function ensurePuzzleSession() {
+    if (puzzleRef.current) return;
+    const order = trainingOrder();
+    const solved = new Set(settingsRef.current.solvedPuzzles);
+    let pos = order.findIndex((i) => !solved.has(PUZZLES[i].id));
+    if (pos < 0) pos = 0;
+    puzzleRef.current = makePuzzleRuntime(order, pos);
+  }
+
+  function ensureLearnSession() {
+    if (learnRef.current) return;
+    const completed = new Set(settingsRef.current.lessonsCompleted);
+    let lessonIndex = LESSONS.findIndex((lesson) => !completed.has(lesson.id));
+    if (lessonIndex < 0) lessonIndex = 0;
+    learnRef.current = makeLearnRuntime(lessonIndex, 0);
+  }
+
+  /** Если игрок уходит с вкладки во время ответа соперника — применяем ответ сразу. */
+  function settlePuzzleOnLeave() {
+    clearPuzzleTimer();
+    const st = puzzleRef.current;
+    if (!st || st.status !== 'opponent') return;
+    const puzzle = currentPuzzle();
+    if (puzzle && st.step < puzzle.solution.length) {
+      try {
+        const reply = st.board.move(puzzle.solution[st.step]) as Move;
+        if (reply) {
+          st.lastMove = [reply.from, reply.to];
+          st.step += 1;
+        }
+      } catch {
+        /* оставляем позицию как есть */
+      }
+    }
+    st.status = 'solving';
+  }
+
+  function loadPuzzleAt(pos: number, animate: boolean, setupAnimation: boolean) {
+    const prev = puzzleRef.current;
+    const order = prev ? prev.order : trainingOrder();
+    clearPuzzleTimer();
+    undoAnimatingRef.current = false;
+    boardRef.current?.cancelAnimation();
+    puzzleRef.current = makePuzzleRuntime(order, pos);
+    orientationRef.current = puzzleRef.current.playerColor;
+    refreshPositionView(animate, setupAnimation);
+    rerender();
+  }
+
+  function puzzleFrontierPos(order: number[], solved: Set<string>): number {
+    const idx = order.findIndex((i) => !solved.has(PUZZLES[i].id));
+    return idx < 0 ? 0 : idx;
+  }
+
+  function handlePuzzleSelect(pos: number) {
+    const st = puzzleRef.current;
+    if (!st) return;
+    if (pos < 0 || pos >= st.order.length) return;
+    const item = PUZZLES[st.order[pos]];
+    if (!item) return;
+    const solved = new Set(settingsRef.current.solvedPuzzles);
+    const frontier = puzzleFrontierPos(st.order, solved);
+    if (!solved.has(item.id) && pos !== frontier) return;
+    if (pos === st.pos && st.status === 'solving') return;
+    clearTrainingSoundTimer();
+    loadPuzzleAt(pos, false, true);
+  }
+
+  function handlePuzzleWrong(move: Move) {
+    const st = puzzleRef.current;
+    if (!st) return;
+    if (!st.penalized) {
+      st.penalized = true;
+      const s = settingsRef.current;
+      persistProgress({
+        puzzleRating: Math.max(PUZZLE_MIN_RATING, s.puzzleRating - PUZZLE_WRONG_PENALTY),
+        puzzleStreak: 0,
+      });
+    }
+    // Фиксируем неудачный ход на доске, чтобы его можно было плавно
+    // откатить кнопкой «Отменить ход» и вернуть фигуру на место.
+    const record = makeRecord(st.board, move);
+    try {
+      st.board.move({ from: move.from, to: move.to, promotion: move.promotion });
+    } catch {
+      /* ignore */
+    }
+    st.wrongPrevLastMove = st.lastMove;
+    st.wrongRecord = record;
+    st.lastMove = [move.from, move.to];
+    if (modeRef.current === 'puzzles') playMoveSound(move, st.board, true);
+    st.status = 'wrong';
+    st.hintShown = false;
+    refreshPositionView(true);
+    rerender();
+  }
+
+  function revertPuzzleWrong(animate: boolean): boolean {
+    const st = puzzleRef.current;
+    const rec = st?.wrongRecord;
+    if (!st || !rec) return false;
+    const targetFen = rec.fenBefore;
+    const prevLast = st.wrongPrevLastMove;
+    st.board = new Chess(targetFen);
+    st.lastMove = prevLast;
+    st.wrongRecord = null;
+    st.wrongPrevLastMove = null;
+    st.status = 'solving';
+    st.hintShown = false;
+    const stages = animate ? buildUndoAnimationStages([rec]) : [];
+    if (animate && stages.length && boardRef.current) {
+      undoAnimatingRef.current = true;
+      beginBoardAnimationWindow();
+      applyMoveBadge();
+      boardRef.current.animateUndo(targetFen, prevLast, stages, orientationRef.current, 220);
+      refreshEvalAndArrows();
+    } else {
+      refreshPositionView(false);
+    }
+    return true;
+  }
+
+  function handlePuzzleMove(move: { from: string; to: string; promotion?: string }) {
+    const st = puzzleRef.current;
+    const puzzle = currentPuzzle();
+    if (!st || !puzzle || st.status !== 'solving') return;
+    if (st.step >= puzzle.solution.length || st.step % 2 !== 0) return;
+    if (st.board.turn() !== st.playerColor) return;
+    const found = findLegalMove(st.board, move);
+    if (!found) return;
+    const expected = expectedMoveOf(st.board.fen(), puzzle.solution[st.step]);
+    if (!expected) return;
+    const matches =
+      found.from === expected.from &&
+      found.to === expected.to &&
+      (found.promotion || undefined) === (expected.promotion || undefined);
+    if (!matches) {
+      handlePuzzleWrong(found);
+      return;
+    }
+
+    st.board.move({ from: found.from, to: found.to, promotion: found.promotion });
+    st.lastMove = [found.from, found.to];
+    st.step += 1;
+    st.hintShown = false;
+    playMoveSound(found, st.board, true);
+
+    if (st.step >= puzzle.solution.length) {
+      st.status = 'solved';
+      const s = settingsRef.current;
+      let gain = 15;
+      if (puzzle.rating >= s.puzzleRating + 100) gain = 20;
+      else if (puzzle.rating <= s.puzzleRating - 100) gain = 10;
+      const newRating = Math.min(PUZZLE_MAX_RATING, s.puzzleRating + gain);
+      st.lastGain = newRating - s.puzzleRating;
+      const solved = s.solvedPuzzles.includes(puzzle.id)
+        ? s.solvedPuzzles
+        : [...s.solvedPuzzles, puzzle.id];
+      persistProgress({
+        puzzleRating: newRating,
+        puzzleStreak: s.puzzleStreak + 1,
+        solvedPuzzles: solved,
+      });
+      refreshPositionView(true);
+      if (modeRef.current === 'puzzles') {
+        clearTrainingSoundTimer();
+        trainingSoundTimerRef.current = window.setTimeout(() => {
+          trainingSoundTimerRef.current = null;
+          if (modeRef.current === 'puzzles') soundsRef.current?.play('game-end');
+        }, 170);
+        showToast(
+          st.lastGain > 0
+            ? `Задача решена! +${st.lastGain} к рейтингу`
+            : 'Задача решена!',
+          'success',
+        );
+      }
+      rerender();
+      return;
+    }
+
+    // Соперник отвечает по решению задачи с плавной анимацией.
+    st.status = 'opponent';
+    refreshPositionView(true);
+    rerender();
+    clearPuzzleTimer();
+    puzzleTimerRef.current = window.setTimeout(() => {
+      puzzleTimerRef.current = null;
+      const cur = puzzleRef.current;
+      if (modeRef.current !== 'puzzles' || cur !== st || cur.status !== 'opponent') return;
+      const p = currentPuzzle();
+      if (!p || cur.step >= p.solution.length) return;
+      let reply: Move | null = null;
+      try {
+        reply = cur.board.move(p.solution[cur.step]) as Move;
+      } catch {
+        reply = null;
+      }
+      if (!reply) {
+        cur.status = 'solving';
+        refreshPositionView(false);
+        rerender();
+        return;
+      }
+      cur.lastMove = [reply.from, reply.to];
+      cur.step += 1;
+      cur.status = 'solving';
+      playMoveSound(reply, cur.board, false);
+      refreshPositionView(true);
+      rerender();
+    }, PUZZLE_OPPONENT_DELAY_MS);
+  }
+
+  function handlePuzzleRetry() {
+    const st = puzzleRef.current;
+    if (!st || st.status !== 'wrong') return;
+    if (!revertPuzzleWrong(true)) {
+      st.status = 'solving';
+      refreshPositionView(false);
+    }
+    rerender();
+  }
+
+  function handlePuzzleUndo() {
+    const st = puzzleRef.current;
+    if (!st || st.status !== 'wrong' || !st.wrongRecord) return;
+    revertPuzzleWrong(true);
+    rerender();
+  }
+
+  function handlePuzzleHint() {
+    const st = puzzleRef.current;
+    if (!st || st.status === 'solved') return;
+    if (st.wrongRecord) {
+      st.board = new Chess(st.wrongRecord.fenBefore);
+      st.lastMove = st.wrongPrevLastMove;
+      st.wrongRecord = null;
+      st.wrongPrevLastMove = null;
+    }
+    st.hintShown = true;
+    if (st.status === 'wrong') st.status = 'solving';
+    refreshPositionView(false);
+    rerender();
+  }
+
+  function handlePuzzleNext() {
+    const st = puzzleRef.current;
+    if (!st) return;
+    const solved = new Set(settingsRef.current.solvedPuzzles);
+    let next = -1;
+    for (let i = 1; i <= st.order.length; i++) {
+      const candidate = (st.pos + i) % st.order.length;
+      if (!solved.has(PUZZLES[st.order[candidate]].id)) {
+        next = candidate;
+        break;
+      }
+    }
+    if (next < 0) next = (st.pos + 1) % st.order.length;
+    loadPuzzleAt(next, false, true);
+  }
+
+  /** Страховка: если анимация расстановки не вызвала колбэк, автоход всё равно выполнится. */
+  function scheduleLearnAutoFallback(st: LearnRuntime) {
+    clearLearnAutoTimer();
+    learnAutoTimerRef.current = window.setTimeout(() => {
+      learnAutoTimerRef.current = null;
+      if (modeRef.current === 'learn' && learnRef.current === st && st.autoMovePending) {
+        performLearnAutoMove();
+      }
+    }, 520);
+  }
+
+  /** Автоматический ход (двойной ход пешки) после завершения расстановки. */
+  function performLearnAutoMove() {
+    const st = learnRef.current;
+    if (!st || modeRef.current !== 'learn' || !st.autoMovePending) return;
+    clearLearnAutoTimer();
+    st.autoMovePending = false;
+    const lesson = LESSONS[st.lessonIndex];
+    const task = lesson?.tasks[st.taskIndex];
+    const auto = task?.autoMove;
+    if (!auto) {
+      refreshPositionView(false);
+      rerender();
+      return;
+    }
+    const found = findLegalMove(st.board, auto);
+    if (!found) {
+      refreshPositionView(false);
+      rerender();
+      return;
+    }
+    st.board.move({ from: found.from, to: found.to, promotion: found.promotion });
+    st.lastMove = [found.from, found.to];
+    st.hintRevealPending = true;
+    playMoveSound(found, st.board, false);
+    refreshBoard(true);
+    rerender();
+    clearLearnAutoTimer();
+    learnAutoTimerRef.current = window.setTimeout(() => {
+      learnAutoTimerRef.current = null;
+      if (modeRef.current === 'learn' && learnRef.current === st && st.hintRevealPending) {
+        revealLearnHint();
+      }
+    }, 360);
+  }
+
+  /** Показывает стрелку-подсказку после плавного автохода и разблокирует доску. */
+  function revealLearnHint() {
+    const st = learnRef.current;
+    if (!st || modeRef.current !== 'learn' || !st.hintRevealPending) return;
+    clearLearnAutoTimer();
+    st.hintRevealPending = false;
+    refreshPositionView(false);
+    rerender();
+  }
+
+  function loadLearnTask(
+    lessonIndex: number,
+    taskIndex: number,
+    options?: { animate?: boolean; setupAnimation?: boolean; clearLessonDone?: boolean },
+  ) {
+    const prev = learnRef.current;
+    const done = new Set(prev?.doneTasks ?? []);
+    const lesson = LESSONS[lessonIndex];
+    if (options?.clearLessonDone && lesson) {
+      for (const item of lesson.tasks) done.delete(lessonIdOfTask(lesson, item));
+    }
+    const task = lesson.tasks[taskIndex];
+    clearLearnAutoTimer();
+    const runtime = makeLearnRuntime(lessonIndex, taskIndex, done);
+    learnRef.current = runtime;
+    orientationRef.current = task.orientation ?? 'w';
+    refreshPositionView(options?.animate === true, options?.setupAnimation === true);
+    if (runtime.autoMovePending) scheduleLearnAutoFallback(runtime);
+    rerender();
+  }
+
+  function handleLearnMove(move: { from: string; to: string; promotion?: string }) {
+    const st = learnRef.current;
+    if (!st || st.status !== 'solving') return;
+    const lesson = LESSONS[st.lessonIndex];
+    const task = lesson?.tasks[st.taskIndex];
+    if (!lesson || !task) return;
+    const found = findLegalMove(st.board, move);
+    if (!found) return;
+    const after = new Chess(st.board.fen());
+    try {
+      after.move({ from: found.from, to: found.to, promotion: found.promotion });
+    } catch {
+      return;
+    }
+    let ok = false;
+    if (task.goal === 'check') ok = after.isCheck();
+    else if (task.goal === 'mate') ok = after.isCheckmate();
+    else if (task.goal === 'stalemate') ok = after.isStalemate();
+    else if (task.solutions?.length) {
+      for (const san of task.solutions) {
+        const expected = expectedMoveOf(st.board.fen(), san);
+        if (
+          expected &&
+          expected.from === found.from &&
+          expected.to === found.to &&
+          (expected.promotion || undefined) === (found.promotion || undefined)
+        ) {
+          ok = true;
+          break;
+        }
+      }
+    }
+    if (!ok) {
+      st.status = 'wrong';
+      refreshPositionView(false);
+      rerender();
+      return;
+    }
+
+    st.board.move({ from: found.from, to: found.to, promotion: found.promotion });
+    st.lastMove = [found.from, found.to];
+    st.status = 'solved';
+    st.doneTasks.add(lessonIdOfTask(lesson, task));
+    playMoveSound(found, st.board, true);
+
+    const allDone = lesson.tasks.every((item) => st.doneTasks.has(lessonIdOfTask(lesson, item)));
+    let newlyCompleted = false;
+    if (allDone) {
+      const s = settingsRef.current;
+      if (!s.lessonsCompleted.includes(lesson.id)) {
+        persistProgress({ lessonsCompleted: [...s.lessonsCompleted, lesson.id] });
+        newlyCompleted = true;
+      }
+    }
+    if (modeRef.current === 'learn') {
+      clearTrainingSoundTimer();
+      trainingSoundTimerRef.current = window.setTimeout(() => {
+        trainingSoundTimerRef.current = null;
+        if (modeRef.current === 'learn') soundsRef.current?.play('game-end');
+      }, 170);
+      if (newlyCompleted) showToast(`Урок пройден: ${lesson.title}`, 'success');
+    }
+    refreshPositionView(true);
+    rerender();
+  }
+
+  function handleLearnRetry() {
+    const st = learnRef.current;
+    const task = currentLearnTask();
+    if (!st || !task) return;
+    clearLearnAutoTimer();
+    const prevFen = st.board.fen();
+    st.board = new Chess(task.fen);
+    st.lastMove = null;
+    st.status = 'solving';
+    st.autoMovePending = !!task.autoMove;
+    st.hintRevealPending = false;
+    const setupAnim = prevFen !== task.fen;
+    refreshPositionView(false, setupAnim);
+    if (st.autoMovePending) {
+      if (setupAnim) scheduleLearnAutoFallback(st);
+      else performLearnAutoMove();
+    }
+    rerender();
+  }
+
+  function handleLearnSelectLesson(index: number) {
+    const st = learnRef.current;
+    if (!st) return;
+    if (index < 0 || index >= LESSONS.length || index === st.lessonIndex) return;
+    clearTrainingSoundTimer();
+    loadLearnTask(index, 0, { animate: false, setupAnimation: true, clearLessonDone: true });
+  }
+
+  function handleLearnNext() {
+    const st = learnRef.current;
+    if (!st || st.status !== 'solved') return;
+    const lesson = LESSONS[st.lessonIndex];
+    clearTrainingSoundTimer();
+    if (st.taskIndex + 1 < lesson.tasks.length) {
+      loadLearnTask(st.lessonIndex, st.taskIndex + 1, { animate: false, setupAnimation: true });
+    } else if (st.lessonIndex + 1 < LESSONS.length) {
+      loadLearnTask(st.lessonIndex + 1, 0, { animate: false, setupAnimation: true });
+    }
+  }
+
+  function animateModeSwitch() {
+    const stage = rootRef.current?.querySelector('.board-stage') as HTMLElement | null;
+    if (!stage) return;
+    try {
+      stage.animate(
+        [
+          { opacity: 0, transform: 'translate3d(0, 12px, 0)' },
+          { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+        ],
+        { duration: MODE_SWITCH_ANIM_MS, easing: MODE_SWITCH_EASE },
+      );
+    } catch {
+      /* ignore */
+    }
   }
 
   // ======================================================================
@@ -1062,7 +1774,16 @@ export default function App() {
   }
 
   function handleBoardMoveRequested(move: { from: string; to: string; promotion?: string }) {
-    if (modeRef.current !== 'play' || undoAnimatingRef.current) return;
+    if (undoAnimatingRef.current) return;
+    if (modeRef.current === 'puzzles') {
+      handlePuzzleMove(move);
+      return;
+    }
+    if (modeRef.current === 'learn') {
+      handleLearnMove(move);
+      return;
+    }
+    if (modeRef.current !== 'play') return;
     const play = playRef.current;
     if (play.over || play.engineError || play.thinking) return;
     const board = playBoard();
@@ -1091,6 +1812,26 @@ export default function App() {
         applyArrows();
         rerender();
         ensureEngineTurn();
+      } else if (modeRef.current === 'puzzles') {
+        refreshPositionView(false);
+        rerender();
+      }
+    }
+    // «Обучение»: после плавной расстановки выполняем автоход (двойной ход
+    // пешки), а после его анимации показываем стрелку-подсказку.
+    if (modeRef.current === 'learn') {
+      const lst = learnRef.current;
+      if (lst?.autoMovePending) {
+        finishBoardAnimationWindow();
+        performLearnAutoMove();
+        flushPendingFirstEngineMove();
+        return;
+      }
+      if (lst?.hintRevealPending) {
+        finishBoardAnimationWindow();
+        revealLearnHint();
+        flushPendingFirstEngineMove();
+        return;
       }
     }
     // Анимация завершена — применяем накопленные результаты анализа одним разом.
@@ -1476,19 +2217,20 @@ export default function App() {
   // ======================================================================
   // Режим разбора
   // ======================================================================
-  function setMode(mode: 'play' | 'review') {
+  function setMode(mode: AppMode) {
     if (exitingStartRef.current) return;
-    if (mode !== 'play' && mode !== 'review') mode = 'play';
+    if (mode !== 'play' && mode !== 'review' && mode !== 'puzzles' && mode !== 'learn') mode = 'play';
     if (mode === modeRef.current) {
       rerender();
       return;
     }
+    const prevMode = modeRef.current;
     if (phaseRef.current === 'start') {
       dismissStartScreen();
     } else if (introRef.current) {
       cancelIntro();
     }
-    if (modeRef.current === 'review' && mode === 'play') {
+    if (prevMode === 'review') {
       api.cancelAnalysis().catch(() => {});
       const review = reviewRef.current;
       if (review.loaded && review.batchRunning) {
@@ -1496,15 +2238,43 @@ export default function App() {
         review.batchId = 0;
       }
     }
+    if (prevMode === 'puzzles') settlePuzzleOnLeave();
+    if (prevMode === 'learn') {
+      clearTrainingSoundTimer();
+      clearLearnAutoTimer();
+    }
+    if (mode !== 'puzzles') clearPuzzleTimer();
+    if (mode !== 'learn') {
+      clearTrainingSoundTimer();
+      clearLearnAutoTimer();
+    }
     undoAnimatingRef.current = false;
     boardRef.current?.cancelAnimation();
+
+    const prevTraining = prevMode === 'puzzles' || prevMode === 'learn';
+    const nextTraining = mode === 'puzzles' || mode === 'learn';
+    if (!prevTraining) baseOrientationRef.current = orientationRef.current;
+    if (!nextTraining && prevTraining) orientationRef.current = baseOrientationRef.current;
+
     setModeBoth(mode);
     boardRef.current?.clearUserMarks();
-    refreshAll();
+    if (mode === 'puzzles') {
+      ensurePuzzleSession();
+      if (puzzleRef.current) orientationRef.current = puzzleRef.current.playerColor;
+    } else if (mode === 'learn') {
+      ensureLearnSession();
+      const task = currentLearnTask();
+      orientationRef.current = task?.orientation ?? 'w';
+    }
+    refreshAll(mode === 'learn');
+    if (mode === 'learn' && learnRef.current?.autoMovePending) {
+      scheduleLearnAutoFallback(learnRef.current);
+    }
+    animateModeSwitch();
     if (mode === 'review') {
       if (reviewRef.current.loaded) beginReviewBatch();
       requestLive('nav');
-    } else {
+    } else if (mode === 'play') {
       ensureEngineTurn();
       requestLive();
     }
@@ -2025,7 +2795,7 @@ export default function App() {
             : '',
         };
       }
-    } else {
+    } else if (modeRef.current === 'review') {
       const review = reviewRef.current;
       const headers = review.loaded ? review.headers : {};
       const diff = review.loaded ? materialDiff(board) : 0;
@@ -2049,6 +2819,64 @@ export default function App() {
         }
         const adv = color === 'w' ? diff : -diff;
         const sub = review.loaded ? colorTitleCap(color) : 'Партия не загружена';
+        info[color] = {
+          color,
+          name: elide(name, 26),
+          subtitle: sub,
+          status,
+          statusKind: kind,
+          material: Math.max(0, adv),
+          clockMs: null,
+          clockActive: false,
+          clockTitle: '',
+        };
+      }
+    } else {
+      // Режимы «Задачи» и «Обучение»: без часов и движка.
+      const diff = materialDiff(board);
+      const colors: Color[] = ['w', 'b'];
+      const puzzleState = puzzleRef.current;
+      const learnState = learnRef.current;
+      for (const color of colors) {
+        const adv = color === 'w' ? diff : -diff;
+        let name: string;
+        let sub: string;
+        let status: string | null = null;
+        let kind: StatusKind = 'muted';
+        if (modeRef.current === 'puzzles' && puzzleState) {
+          const isHuman = color === puzzleState.playerColor;
+          if (isHuman) {
+            name = 'Вы';
+            sub = 'Задачи · тактика';
+            if (puzzleState.status === 'wrong') {
+              status = 'Ошибка';
+              kind = 'red';
+            } else if (puzzleState.status === 'solved') {
+              status = 'Решено';
+              kind = 'accent';
+            } else if (puzzleState.status === 'solving' && board.turn() === color) {
+              status = 'Ваш ход';
+              kind = 'accent';
+            }
+          } else {
+            name = 'Соперник';
+            sub = 'Ответный ход';
+            if (puzzleState.status === 'opponent') {
+              status = 'Отвечает…';
+              kind = 'amber';
+            } else if (puzzleState.status === 'solving' && board.turn() === color) {
+              status = 'Ходит';
+              kind = 'muted';
+            }
+          }
+        } else {
+          name = color === 'w' ? 'Белые' : 'Чёрные';
+          sub = 'Обучение';
+          if (learnState && learnState.status === 'solving' && board.turn() === color) {
+            status = 'Ходит';
+            kind = 'blue';
+          }
+        }
         info[color] = {
           color,
           name: elide(name, 26),
@@ -2167,12 +2995,24 @@ export default function App() {
         loaded = { ...DEFAULT_SETTINGS };
       }
       if (disposed) return;
+      const loadedRating = Number(loaded.puzzleRating);
+      const loadedStreak = Number(loaded.puzzleStreak);
       settingsRef.current = {
         ...DEFAULT_SETTINGS,
         ...loaded,
         timeControl: normalizeTimeControlId(loaded.timeControl),
         uiTheme: normalizeUiTheme(loaded.uiTheme),
         accent: normalizeAccent(loaded.accent),
+        puzzleRating: Number.isFinite(loadedRating)
+          ? Math.max(PUZZLE_MIN_RATING, Math.min(PUZZLE_MAX_RATING, Math.trunc(loadedRating)))
+          : DEFAULT_SETTINGS.puzzleRating,
+        puzzleStreak: Number.isFinite(loadedStreak) ? Math.max(0, Math.trunc(loadedStreak)) : 0,
+        solvedPuzzles: Array.isArray(loaded.solvedPuzzles)
+          ? loaded.solvedPuzzles.filter((id): id is string => typeof id === 'string')
+          : [],
+        lessonsCompleted: Array.isArray(loaded.lessonsCompleted)
+          ? loaded.lessonsCompleted.filter((id): id is string => typeof id === 'string')
+          : [],
       };
       applyUiAppearance(settingsRef.current.uiTheme, settingsRef.current.accent);
       playRef.current = newPlaySession('w', settingsRef.current.elo);
@@ -2215,6 +3055,18 @@ export default function App() {
       if (boardAnimTimerRef.current !== null) {
         window.clearTimeout(boardAnimTimerRef.current);
         boardAnimTimerRef.current = null;
+      }
+      if (puzzleTimerRef.current !== null) {
+        window.clearTimeout(puzzleTimerRef.current);
+        puzzleTimerRef.current = null;
+      }
+      if (trainingSoundTimerRef.current !== null) {
+        window.clearTimeout(trainingSoundTimerRef.current);
+        trainingSoundTimerRef.current = null;
+      }
+      if (learnAutoTimerRef.current !== null) {
+        window.clearTimeout(learnAutoTimerRef.current);
+        learnAutoTimerRef.current = null;
       }
       const s = settingsRef.current;
       api.saveSettings(s).catch(() => {});
@@ -2580,6 +3432,18 @@ export default function App() {
   const navIdx = navLoaded ? review.index : 0;
   const navTotal = navLoaded ? review.records.length : 0;
 
+  const trainingMode = mode === 'puzzles' || mode === 'learn';
+  const puzzleState = puzzleRef.current;
+  const puzzle = puzzleState ? currentPuzzle() : null;
+  const learnState = learnRef.current;
+  const puzzleHintSan =
+    puzzleState && puzzle && puzzleState.step < puzzle.solution.length
+      ? puzzle.solution[puzzleState.step]
+      : null;
+  const solvedPuzzlesSet = new Set(s.solvedPuzzles);
+  const puzzleOrder = puzzleState ? puzzleState.order : trainingOrder();
+  const puzzleFrontier = puzzleFrontierPos(puzzleOrder, solvedPuzzlesSet);
+
   return (
     <div className="app-root" ref={rootRef}>
       <div className="app-content">
@@ -2705,7 +3569,7 @@ export default function App() {
             >
               <div className="sidebar-content">
                 <div className="sidebar-scroll">
-                  <div className="sidebar-inner">
+                  <div className="sidebar-inner mode-panel-anim" key={mode}>
                     {mode === 'play' && (
                       <div
                         ref={playCardSlotRef}
@@ -2726,20 +3590,62 @@ export default function App() {
                         onAnalyze={onAnalyzeClicked}
                       />
                     )}
+                    {mode === 'puzzles' && puzzleState && puzzle && (
+                      <PuzzlesPanel
+                        puzzle={puzzle}
+                        index={puzzleState.pos}
+                        total={puzzleState.order.length}
+                        status={puzzleState.status}
+                        turn={puzzleState.board.turn() as Color}
+                        moveNo={Math.floor(puzzleState.step / 2) + 1}
+                        moveTotal={Math.ceil(puzzle.solution.length / 2)}
+                        rating={s.puzzleRating}
+                        streak={s.puzzleStreak}
+                        solvedCount={s.solvedPuzzles.length}
+                        hintShown={puzzleState.hintShown}
+                        hintSan={puzzleState.hintShown ? puzzleHintSan : null}
+                        lastGain={puzzleState.lastGain}
+                        order={puzzleOrder}
+                        solvedIds={solvedPuzzlesSet}
+                        frontierPos={puzzleFrontier}
+                        canUndo={puzzleState.status === 'wrong' && !!puzzleState.wrongRecord}
+                        onSelectPuzzle={handlePuzzleSelect}
+                        onUndo={handlePuzzleUndo}
+                        onRetry={handlePuzzleRetry}
+                        onHint={handlePuzzleHint}
+                        onNext={handlePuzzleNext}
+                      />
+                    )}
+                    {mode === 'learn' && learnState && (
+                      <LearnPanel
+                        lessons={LESSONS}
+                        lessonIndex={learnState.lessonIndex}
+                        taskIndex={learnState.taskIndex}
+                        completedLessons={new Set(s.lessonsCompleted)}
+                        doneTasks={learnState.doneTasks}
+                        taskStatus={learnState.status}
+                        turn={learnState.board.turn() as Color}
+                        onSelectLesson={handleLearnSelectLesson}
+                        onRetryTask={handleLearnRetry}
+                        onNextTask={handleLearnNext}
+                      />
+                    )}
                     {showHints && classView && <ClassificationCard view={classView} />}
                     {showHints && linesView && <LinesCard view={linesView} />}
-                    <div className="moves-host" ref={movesHostRef}>
-                      <MovesCard
-                        records={movesRecords}
-                        revision={movesRev}
-                        currentIndex={movesCurrent}
-                        interactive={movesInteractive}
-                        emptyText={movesEmpty}
-                        marksVisible={showHints}
-                        filter={movesFilter}
-                        onSelectPly={onMovesSelectPly}
-                      />
-                    </div>
+                    {!trainingMode && (
+                      <div className="moves-host" ref={movesHostRef}>
+                        <MovesCard
+                          records={movesRecords}
+                          revision={movesRev}
+                          currentIndex={movesCurrent}
+                          interactive={movesInteractive}
+                          emptyText={movesEmpty}
+                          marksVisible={showHints}
+                          filter={movesFilter}
+                          onSelectPly={onMovesSelectPly}
+                        />
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -2791,6 +3697,7 @@ export default function App() {
           onPreviewAccent={previewAccent}
           onCancel={cancelSettings}
           onSave={saveSettingsFromDialog}
+          onNotify={(text) => showToast(text, 'success')}
         />
       )}
 

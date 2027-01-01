@@ -33,6 +33,13 @@ import {
 } from '../lib/pieces';
 import { PieceImg } from './PieceImg';
 
+export type PositionStatus = 'check' | 'checkmate' | 'stalemate';
+type PositionStatusPlacement = 'top' | 'bottom';
+interface PositionStatusView {
+  status: PositionStatus;
+  placement: PositionStatusPlacement;
+}
+
 export interface BoardHandle {
   setBoard: (
     fen: string,
@@ -57,6 +64,7 @@ export interface BoardHandle {
   cancelAnimation: () => void;
   setTheme: (id: string) => void;
   setPieceStyle: (id: string) => void;
+  setPositionStatus: (status: PositionStatus | null) => void;
 }
 
 interface Props {
@@ -77,6 +85,7 @@ const CASTLE_ROOK_MS = 220;
 const UNDO_ANIMATION_MS = 200;
 const SETUP_SLIDE_MS = 280;
 const SETUP_FADE_MS = 220;
+const ARROW_FADE_MS = 240;
 
 // Тактильная физика перетаскивания фигур.
 const DRAG_LIFT_SCALE = 1.1;
@@ -162,6 +171,14 @@ interface SetupSlide {
 interface SetupFade {
   square: string;
   symbol: string;
+}
+
+interface FadingArrow {
+  kind: 'hint' | 'user';
+  from: string;
+  to: string;
+  arrowKind: string;
+  start: number;
 }
 
 interface AnimState {
@@ -656,6 +673,7 @@ function createController(
     onAnimationFinished: () => void;
   }>,
   setPromo: (p: { left: number; top: number; moves: Move[] } | null) => void,
+  setPositionStatusView: (view: PositionStatusView | null) => void,
   initialTheme: string,
   initialPieceStyle: string,
 ): Controller {
@@ -691,6 +709,8 @@ function createController(
 
   let drawRaf = 0;
   let destroyed = false;
+  let fadingArrows: FadingArrow[] = [];
+  let arrowFadeRaf = 0;
 
   // Кэш статических слоёв доски (клетки/текстура и координаты) и спрайтов теней.
   let staticLayer: HTMLCanvasElement | null = null;
@@ -713,6 +733,46 @@ function createController(
 
   // ---- Анимация ----------------------------------------------------------
   const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
+
+  // Плавное растворение стрелок перед удалением из отрисовки.
+  const arrowFadeTick = () => {
+    arrowFadeRaf = 0;
+    const now = performance.now();
+    fadingArrows = fadingArrows.filter((a) => now - a.start < ARROW_FADE_MS);
+    requestDraw();
+    if (fadingArrows.length && !destroyed) {
+      arrowFadeRaf = requestAnimationFrame(arrowFadeTick);
+    }
+  };
+
+  const ensureArrowFadeRaf = () => {
+    if (!arrowFadeRaf && fadingArrows.length && !destroyed) {
+      arrowFadeRaf = requestAnimationFrame(arrowFadeTick);
+    }
+  };
+
+  const pushFadingArrow = (item: Omit<FadingArrow, 'start'>) => {
+    const now = performance.now();
+    fadingArrows = fadingArrows.filter((a) => {
+      const stale = now - a.start >= ARROW_FADE_MS;
+      if (stale) return false;
+      return !(a.kind === item.kind && a.from === item.from && a.to === item.to);
+    });
+    fadingArrows.push({ ...item, start: now });
+    ensureArrowFadeRaf();
+  };
+
+  const fadeHintArrows = (arrows: Arrow[]) => {
+    for (const a of arrows) {
+      pushFadingArrow({ kind: 'hint', from: a.from, to: a.to, arrowKind: a.kind });
+    }
+  };
+
+  const fadeUserArrows = (arrows: [string, string][]) => {
+    for (const [from, to] of arrows) {
+      pushFadingArrow({ kind: 'user', from, to, arrowKind: 'user' });
+    }
+  };
 
   const stopAnimRaf = () => {
     if (S.anim.raf) cancelAnimationFrame(S.anim.raf);
@@ -1133,6 +1193,7 @@ function createController(
 
   const clearUserMarks = () => {
     if (S.userHighlights.size || S.userArrows.length || S.rmbStart !== null) {
+      if (S.userArrows.length) fadeUserArrows(S.userArrows);
       S.userHighlights.clear();
       S.userArrows = [];
       S.rmbStart = null;
@@ -1151,8 +1212,13 @@ function createController(
   const toggleUserArrow = (from: string, to: string) => {
     if (from === to) return;
     const index = S.userArrows.findIndex(([f, t]) => f === from && t === to);
-    if (index >= 0) S.userArrows.splice(index, 1);
-    else S.userArrows.push([from, to]);
+    if (index >= 0) {
+      S.userArrows.splice(index, 1);
+      pushFadingArrow({ kind: 'user', from, to, arrowKind: 'user' });
+    } else {
+      S.userArrows.push([from, to]);
+      fadingArrows = fadingArrows.filter((a) => !(a.kind === 'user' && a.from === from && a.to === to));
+    }
     requestDraw();
   };
 
@@ -1211,6 +1277,7 @@ function createController(
     }
     if (e.button !== 0) return;
     if (S.userHighlights.size || S.userArrows.length || S.rmbStart !== null) {
+      if (S.userArrows.length) fadeUserArrows(S.userArrows);
       S.userHighlights.clear();
       S.userArrows = [];
       S.rmbStart = null;
@@ -1625,6 +1692,7 @@ function createController(
     to: string,
     kind: string,
     s: number,
+    opacity = 1,
   ) => {
     const best = kind === 'best';
     const color = best ? ARROW_BEST : ARROW_SECOND;
@@ -1642,6 +1710,7 @@ function createController(
     if (!points) return;
     const path = makePath(points);
     ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, opacity));
     ctx.strokeStyle = `rgba(6,14,12,${(90 / 255).toFixed(4)})`;
     ctx.lineWidth = s * 0.042;
     ctx.lineCap = 'round';
@@ -1658,6 +1727,7 @@ function createController(
     to: string,
     s: number,
     preview = false,
+    opacity = 1,
   ) => {
     const alpha = preview ? 120 : 191;
     const color = `rgba(${USER_ARROW_RGB[0]},${USER_ARROW_RGB[1]},${USER_ARROW_RGB[2]},${(alpha / 255).toFixed(4)})`;
@@ -1666,6 +1736,7 @@ function createController(
     if (!points) return;
     const path = makePath(points);
     ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, opacity));
     ctx.strokeStyle = `rgba(10,8,4,${underAlpha.toFixed(4)})`;
     ctx.lineWidth = s * 0.045;
     ctx.lineCap = 'round';
@@ -1992,6 +2063,18 @@ function createController(
       }
     }
 
+    // 8.55. Плавно растворяющиеся стрелки (после хода или клика по доске).
+    if (fadingArrows.length && !S.overlayTitle) {
+      const now = performance.now();
+      for (const fa of fadingArrows) {
+        const t = Math.max(0, Math.min(1, (now - fa.start) / ARROW_FADE_MS));
+        const opacity = 1 - easeOutCubic(t);
+        if (opacity <= 0.01) continue;
+        if (fa.kind === 'hint') drawArrow(ctx, fa.from, fa.to, fa.arrowKind, s, opacity);
+        else drawUserArrow(ctx, fa.from, fa.to, s, false, opacity);
+      }
+    }
+
     // 8.6. Круглый бейдж оценки хода.
     drawBadge(ctx, s);
 
@@ -2073,6 +2156,7 @@ function createController(
     S.overlayTitle = overlayTitle;
     S.overlaySubtitle = overlaySubtitle;
     if (positionChanged || overlayTitle) {
+      if (S.userArrows.length) fadeUserArrows(S.userArrows);
       S.userHighlights.clear();
       S.userArrows = [];
       S.rmbStart = null;
@@ -2161,6 +2245,7 @@ function createController(
     if (orientation) S.orientation = orientation;
     S.overlayTitle = '';
     S.overlaySubtitle = '';
+    if (S.userArrows.length) fadeUserArrows(S.userArrows);
     S.userHighlights.clear();
     S.userArrows = [];
     S.rmbStart = null;
@@ -2199,10 +2284,17 @@ function createController(
       cleaned.every(
         (a, i) => a.from === S.arrows[i].from && a.to === S.arrows[i].to && a.kind === S.arrows[i].kind,
       );
-    if (!same) {
-      S.arrows = cleaned;
-      requestDraw();
+    if (same) return;
+    const nextKeys = new Set(cleaned.map((a) => `${a.kind}:${a.from}:${a.to}`));
+    const removed = S.arrows.filter((a) => !nextKeys.has(`${a.kind}:${a.from}:${a.to}`));
+    if (removed.length) fadeHintArrows(removed);
+    if (cleaned.length) {
+      fadingArrows = fadingArrows.filter(
+        (a) => !(a.kind === 'hint' && nextKeys.has(`${a.arrowKind}:${a.from}:${a.to}`)),
+      );
     }
+    S.arrows = cleaned;
+    requestDraw();
   };
 
   const cancelAnimation: BoardHandle['cancelAnimation'] = () => {
@@ -2258,6 +2350,30 @@ function createController(
       cancelAnimation,
       setTheme,
       setPieceStyle,
+      setPositionStatus: (status) => {
+        if (!status) {
+          setPositionStatusView(null);
+          return;
+        }
+        // Король стороны, получившей шах/мат/пат, — это сторона, чей сейчас ход.
+        const turnColor = S.board.turn();
+        let kingRank: number | null = null;
+        const rows = S.board.board();
+        for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
+          for (const cell of rows[rowIdx]) {
+            if (cell && cell.type === 'k' && cell.color === turnColor) {
+              kingRank = 8 - rowIdx;
+            }
+          }
+        }
+        const whiteBottom = S.orientation === 'w';
+        const kingInUpperHalf =
+          kingRank !== null && (whiteBottom ? kingRank >= 5 : kingRank <= 4);
+        setPositionStatusView({
+          status,
+          placement: kingInUpperHalf ? 'bottom' : 'top',
+        });
+      },
     },
     destroy: () => {
       destroyed = true;
@@ -2266,6 +2382,9 @@ function createController(
       finishDragVisual();
       pendingDrop = null;
       if (drawRaf) cancelAnimationFrame(drawRaf);
+      if (arrowFadeRaf) cancelAnimationFrame(arrowFadeRaf);
+      arrowFadeRaf = 0;
+      fadingArrows = [];
       staticLayer = null;
       staticLayerKey = '';
       coordLayer = null;
@@ -2302,7 +2421,13 @@ function BoardCanvasImpl({
   const promoOpenRef = useRef(false);
   const pieceStyleRef = useRef(initialPieceStyle);
   const [promo, setPromo] = useState<{ left: number; top: number; moves: Move[] } | null>(null);
+  const [positionStatus, setPositionStatus] = useState<PositionStatusView | null>(null);
+  const lastPositionStatusRef = useRef<PositionStatusView>({ status: 'check', placement: 'top' });
   promoOpenRef.current = !!promo;
+
+  useEffect(() => {
+    if (positionStatus) lastPositionStatusRef.current = positionStatus;
+  }, [positionStatus]);
 
   useImperativeHandle(
     handleRef,
@@ -2317,6 +2442,9 @@ function BoardCanvasImpl({
       setPieceStyle: (id: string) => {
         pieceStyleRef.current = id;
         ctrlRef.current?.handle.setPieceStyle(id);
+      },
+      setPositionStatus: (status: PositionStatus | null) => {
+        ctrlRef.current?.handle.setPositionStatus(status);
       },
     }),
     [],
@@ -2337,6 +2465,7 @@ function BoardCanvasImpl({
       dragLayer,
       callbacksRef,
       setPromo,
+      setPositionStatus,
       initialTheme,
       initialPieceStyle,
     ) as Controller & { setPromoChecker: (fn: () => boolean) => void };
@@ -2386,12 +2515,60 @@ function BoardCanvasImpl({
   }, [promo]);
 
   const color = promo?.moves[0]?.color ?? 'w';
+  const statusShown = positionStatus ?? lastPositionStatusRef.current;
+  const statusKind = statusShown.status;
+  const statusPlacement = statusShown.placement;
+  const statusText =
+    statusKind === 'check' ? 'ШАХ!' : statusKind === 'checkmate' ? 'МАТ! Победа' : 'ПАТ! Ничья';
+  const statusBackground =
+    statusKind === 'check'
+      ? 'linear-gradient(135deg, #fbbf24 0%, #f97316 100%)'
+      : statusKind === 'checkmate'
+        ? 'linear-gradient(135deg, #34d399 0%, #16a34a 50%, #ef4444 100%)'
+        : 'linear-gradient(135deg, #64748b 0%, #3b82f6 100%)';
+  const statusGlow =
+    statusKind === 'check'
+      ? '0 10px 28px rgba(249, 115, 22, 0.48)'
+      : statusKind === 'checkmate'
+        ? '0 10px 30px rgba(34, 197, 94, 0.45)'
+        : '0 10px 28px rgba(59, 130, 246, 0.35)';
 
   return (
     <div className="board-wrap" ref={wrapRef} style={style}>
       <canvas ref={canvasRef} className="board-canvas" />
       <div className="board-anim-layer" ref={animLayerRef} />
       <div className="board-drag-layer" ref={dragLayerRef} />
+      <div
+        className={`board-position-status${positionStatus ? ' visible' : ''} board-position-status-${statusKind} ${statusPlacement === 'bottom' ? 'bottom-6' : 'top-6'}`}
+        aria-hidden={positionStatus === null}
+        aria-live="polite"
+        style={{
+          position: 'absolute',
+          left: '50%',
+          zIndex: 60,
+          pointerEvents: 'none',
+          userSelect: 'none',
+          whiteSpace: 'nowrap',
+          padding: '8px 24px',
+          borderRadius: 999,
+          border: '1px solid rgba(255, 255, 255, 0.42)',
+          background: statusBackground,
+          boxShadow: `${statusGlow}, inset 0 1px 0 rgba(255, 255, 255, 0.35)`,
+          color: '#ffffff',
+          fontSize: 'clamp(16px, 2.4vw, 24px)',
+          fontWeight: 900,
+          letterSpacing: '0.06em',
+          lineHeight: 1.1,
+          textShadow: '0 2px 8px rgba(0, 0, 0, 0.38)',
+          opacity: positionStatus ? 1 : 0,
+          transform: `translate3d(-50%, 0, 0) scale(${positionStatus ? 1 : 0.82})`,
+          transition:
+            'opacity 220ms cubic-bezier(0.22, 1, 0.36, 1), transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+          willChange: 'opacity, transform',
+        }}
+      >
+        {statusText}
+      </div>
       {promo && (
         <>
           <div
