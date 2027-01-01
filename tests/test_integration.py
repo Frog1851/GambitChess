@@ -79,6 +79,10 @@ class IntegrationTest(unittest.TestCase):
         cls.win.resize(1420, 900)
         cls.win.show()
         cls.pump(80)
+        # Стартовый экран: запускаем первую партию, чтобы перейти в обычный игровой режим.
+        cls.win.play_card.new_btn.click()
+        cls.wait(lambda: not cls.win._intro_animating, 3.0)
+        cls.pump(80)
 
     @classmethod
     def tearDownClass(cls) -> None:

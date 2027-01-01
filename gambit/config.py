@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,8 +42,25 @@ def app_dir() -> Path:
 
 
 def settings_path() -> Path:
-    """Файл настроек: config/settings.json рядом с .exe (или с main.py в исходниках)."""
+    """Файл настроек пользователя: Документы/GambitChess/settings.json."""
+    return Path.home() / "Documents" / "GambitChess" / "settings.json"
+
+
+def legacy_settings_path() -> Path:
+    """Старый путь настроек: config/settings.json рядом с .exe (или с main.py)."""
     return app_dir() / "config" / "settings.json"
+
+
+def _migrate_legacy_settings() -> None:
+    """Создаёт папку настроек и один раз переносит старый config/settings.json."""
+    target = settings_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        legacy = legacy_settings_path()
+        if not target.exists() and legacy.is_file():
+            shutil.copy2(legacy, target)
+    except OSError:
+        pass
 
 
 ASSETS_DIR = resource_path("assets")
@@ -170,7 +188,11 @@ def _json_put(data: dict, key: str, value) -> None:
 
 def load_settings() -> AppSettings:
     store = _ini_store()
-    json_data = {} if store is not None else _read_json_settings()
+    if store is not None:
+        json_data = {}
+    else:
+        _migrate_legacy_settings()
+        json_data = _read_json_settings()
 
     def value(key: str, default):
         if store is not None:

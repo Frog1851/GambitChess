@@ -446,6 +446,11 @@ class PlayControlCard(QFrame):
     def set_undo_enabled(self, enabled: bool) -> None:
         self.undo_btn.setEnabled(bool(enabled))
 
+    def set_game_actions_visible(self, visible: bool) -> None:
+        """Показывает/скрывает кнопки «Отменить ход» и «Сдаться»."""
+        self.undo_btn.setVisible(bool(visible))
+        self.secondary_btn.setVisible(bool(visible))
+
     def set_secondary_mode(self, mode: str, enabled: bool = True) -> None:
         self._secondary_mode = "review" if mode == "review" else "resign"
         if self._secondary_mode == "resign":

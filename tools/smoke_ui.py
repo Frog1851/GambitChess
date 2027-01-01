@@ -89,6 +89,8 @@ window = MainWindow(settings)
 window.resize(1420, 900)
 window.show()
 pump(100)
+window.play_card.new_btn.click()
+wait_until(lambda: not window._intro_animating, timeout=3, label="start intro")
 
 ok_ready = wait_until(
     lambda: window.analysis_state == "ready" and window.play_state == "ready",

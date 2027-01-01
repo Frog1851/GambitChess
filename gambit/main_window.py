@@ -6,20 +6,25 @@ from typing import Any
 
 import chess
 from PyQt6.QtCore import (
+    QCoreApplication,
     QEasingCurve,
     QEvent,
     QParallelAnimationGroup,
     QPoint,
     QPropertyAnimation,
+    QRect,
     QSize,
     Qt,
     QTimer,
+    pyqtProperty,
 )
 from PyQt6.QtGui import QIcon, QKeyEvent, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QDialog,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -81,6 +86,10 @@ BATCH_TIME_LIMIT = 1.0
 ENGINE_MOVE_TIME = 0.8
 SIDEBAR_WIDTH = 384
 SIDEBAR_ANIM_MS = 240
+START_CARD_WIDTH = 440
+INTRO_ANIM_MS = 350
+MOVES_INTRO_OFFSET = 36
+QWIDGETSIZE_MAX = 16777215
 
 PIECE_VALUES = {
     chess.PAWN: 1,
@@ -156,6 +165,51 @@ class _SidebarClip(QWidget):
         self._content.setGeometry(0, 0, self._content_width, max(0, self.height()))
 
 
+class _LeftHost(QWidget):
+    """Хост левой колонки: позволяет анимировать вертикальное смещение панели."""
+
+    def __init__(self, panel: QWidget, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._panel = panel
+        self._offset = 0
+        self.setObjectName("LeftHost")
+        self.setStyleSheet("QWidget#LeftHost { background: transparent; border: none; }")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        panel.setParent(self)
+        self._sync()
+
+    def get_offset(self) -> int:
+        return self._offset
+
+    def set_offset(self, value: int) -> None:
+        self._offset = int(round(value))
+        self._sync()
+
+    offset = pyqtProperty(int, fget=get_offset, fset=set_offset)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync()
+
+    def _sync(self) -> None:
+        self._panel.setGeometry(0, self._offset, max(1, self.width()), max(1, self.height()))
+
+
+class _MovesHost(_LeftHost):
+    """Хост карточки «Ходы партии»: анимирует её вертикальное смещение."""
+
+    def __init__(self, panel: QWidget, parent: QWidget | None = None) -> None:
+        super().__init__(panel, parent)
+        self.setObjectName("MovesHost")
+        self.setStyleSheet("QWidget#MovesHost { background: transparent; border: none; }")
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self._panel.sizeHint()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return self._panel.minimumSizeHint()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, settings: AppSettings | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -180,6 +234,14 @@ class MainWindow(QMainWindow):
         self._sidebar_max_anim: QPropertyAnimation | None = None
         self._player_bar_slots: list[_BoardAlignedBar] = []
 
+        # ---- Стартовый экран и анимация входа в партию ------------------------
+        self._start_screen_active: bool = False
+        self._intro_animating: bool = False
+        self._intro_group: QParallelAnimationGroup | None = None
+        self._intro_opacity_left: QGraphicsOpacityEffect | None = None
+        self._intro_opacity_moves: QGraphicsOpacityEffect | None = None
+        self._start_card_height: int = 0
+
         # ---- Движки ----------------------------------------------------------
         self.analysis_thread: AnalysisWorker | None = None
         self.play_thread: PlayWorker | None = None
@@ -196,6 +258,7 @@ class MainWindow(QMainWindow):
         self._save_timer.timeout.connect(self._save_settings_quietly)
 
         self._build_ui()
+        self._enter_start_screen()
         self._sync_mode_buttons()
         self._refresh_side_cards()
         self._refresh_all(rebuild=True)
@@ -231,7 +294,10 @@ class MainWindow(QMainWindow):
         self._body_layout = body
 
         # ---- Левая колонка: игроки, доска, навигация --------------------------
-        left = QVBoxLayout()
+        self.left_panel = QWidget()
+        self.left_panel.setObjectName("LeftPanel")
+        self.left_panel.setStyleSheet("QWidget#LeftPanel { background: transparent; border: none; }")
+        left = QVBoxLayout(self.left_panel)
         left.setSpacing(8)
         left.setContentsMargins(0, 0, 0, 0)
 
@@ -253,7 +319,8 @@ class MainWindow(QMainWindow):
         left.addWidget(self.board_area, 1)
         left.addWidget(self.bottom_bar_slot)
         left.addWidget(self._build_nav_bar())
-        body.addLayout(left, 1)
+        self.left_host = _LeftHost(self.left_panel)
+        body.addWidget(self.left_host, 1)
 
         # ---- Правая колонка ---------------------------------------------------
         self.sidebar = self._build_sidebar()
@@ -455,7 +522,15 @@ class MainWindow(QMainWindow):
         self.play_card.reviewRequested.connect(self._convert_play_to_review)
         self.play_card.eloChanged.connect(self._on_elo_changed)
         self.play_card.sideChanged.connect(self._on_side_changed)
-        lay.addWidget(self.play_card)
+        self.play_card_host = QWidget()
+        self.play_card_host.setObjectName("PlayCardHost")
+        self.play_card_host.setStyleSheet("QWidget#PlayCardHost { background: transparent; border: none; }")
+        host_lay = QVBoxLayout(self.play_card_host)
+        host_lay.setContentsMargins(0, 0, 0, 0)
+        host_lay.setSpacing(0)
+        host_lay.addWidget(self.play_card)
+        self.play_card_host_layout = host_lay
+        lay.addWidget(self.play_card_host)
 
         self.review_card = ReviewControlCard()
         self.review_card.loadPgnRequested.connect(self._on_load_pgn_requested)
@@ -473,10 +548,281 @@ class MainWindow(QMainWindow):
         self.moves_card.plySelected.connect(self._on_ply_selected)
         self.moves_card.setMinimumHeight(156)
         self.moves_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        lay.addWidget(self.moves_card, 1)
+        self.moves_host = _MovesHost(self.moves_card)
+        self.moves_host.setMinimumHeight(156)
+        lay.addWidget(self.moves_host, 1)
 
         self.review_card.show_empty()
         return _SidebarClip(content, SIDEBAR_WIDTH)
+
+    # ======================================================================
+    # Стартовый экран и анимация начала партии
+    # ======================================================================
+    def _enter_start_screen(self) -> None:
+        """Начальное состояние: только карточка матча по центру окна."""
+        self._start_screen_active = True
+        self._intro_animating = False
+        card = self.play_card
+        card.set_game_actions_visible(False)
+
+        self._start_card_height = max(int(card.sizeHint().height()), 180)
+        self.play_card_host_layout.removeWidget(card)
+        card.setParent(self.root)
+        card.show()
+        card.raise_()
+        self.play_card_host.setFixedHeight(self._start_card_height)
+
+        self.sidebar.setMinimumWidth(0)
+        self.sidebar.setMaximumWidth(0)
+        self.sidebar.hide()
+        self.left_panel.hide()
+        self.left_host.set_offset(0)
+        self.moves_host.set_offset(0)
+        self.moves_card.hide()
+        self.moves_host.hide()
+        self.sidebar_btn.hide()
+        self._position_start_card()
+
+    def _position_start_card(self) -> None:
+        """Ставит карточку матча ровно по центру окна на стартовом экране."""
+        if not self._start_screen_active or self._intro_animating:
+            return
+        root = self.root
+        width = START_CARD_WIDTH
+        height = max(self._start_card_height, int(self.play_card.sizeHint().height()))
+        self._start_card_height = height
+        x = max(0, (root.width() - width) // 2)
+        y = max(0, (root.height() - height) // 2)
+        self.play_card.setGeometry(x, y, width, height)
+        self.play_card.raise_()
+
+    def _finish_normal_layout(self) -> None:
+        """Возвращает оверлейные виджеты в лейаут и показывает обычный режим."""
+        group = self._intro_group
+        self._intro_group = None
+        if group is not None:
+            group.stop()
+            group.deleteLater()
+        self._start_screen_active = False
+        self._intro_animating = False
+        self._sidebar_animating = False
+
+        card = self.play_card
+        host = self.play_card_host
+        card.set_game_actions_visible(True)
+        host.setMinimumHeight(0)
+        host.setMaximumHeight(QWIDGETSIZE_MAX)
+        if self.play_card_host_layout.indexOf(card) == -1:
+            self.play_card_host_layout.addWidget(card)
+        card.show()
+
+        self.sidebar.setMinimumWidth(SIDEBAR_WIDTH)
+        self.sidebar.setMaximumWidth(SIDEBAR_WIDTH)
+        self.sidebar.show()
+        self._sidebar_visible = True
+        self.sidebar_btn.setEnabled(True)
+        self.sidebar_btn.show()
+        self._update_sidebar_button()
+
+        self.left_host.show()
+        if self.left_panel.parent() is not self.left_host:
+            self.left_panel.setParent(self.left_host)
+        self.left_panel.setGraphicsEffect(None)
+        self.left_panel.show()
+
+        if self.moves_card.parent() is not self.moves_host:
+            self.moves_card.setParent(self.moves_host)
+        self.moves_card.setGraphicsEffect(None)
+        self.moves_host.show()
+        self.moves_card.show()
+
+        self._intro_opacity_left = None
+        self._intro_opacity_moves = None
+        self._on_sidebar_animation_step()
+        self.left_host.set_offset(0)
+        self.moves_host.set_offset(0)
+        self._refresh_play_card()
+
+    def _dismiss_start_screen(self) -> None:
+        """Мгновенно убирает стартовый экран (например, при переходе в разбор)."""
+        if not (self._start_screen_active or self._intro_animating):
+            return
+        self._finish_normal_layout()
+        self._refresh_position_view(animate=False)
+
+    def _measure_intro_targets(self) -> dict[str, QRect]:
+        """Измеряет настоящие финальные позиции виджетов в уже собранном лейауте."""
+        card = self.play_card
+        host = self.play_card_host
+        root = self.root
+
+        # Переводим интерфейс в финальное игровое состояние.
+        self.sidebar.setMinimumWidth(SIDEBAR_WIDTH)
+        self.sidebar.setMaximumWidth(SIDEBAR_WIDTH)
+        self.sidebar.show()
+        self._sidebar_visible = True
+        self.sidebar_btn.setEnabled(True)
+        self.sidebar_btn.show()
+        self._update_sidebar_button()
+
+        host.setMinimumHeight(0)
+        host.setMaximumHeight(QWIDGETSIZE_MAX)
+        if self.play_card_host_layout.indexOf(card) == -1:
+            self.play_card_host_layout.addWidget(card)
+        card.set_game_actions_visible(True)
+        card.set_secondary_mode("resign", enabled=not self.play.engine_error)
+        card.set_undo_enabled(
+            self.mode == "play" and bool(self.play.records) and not self._undo_animating
+        )
+        card.show()
+
+        self.left_host.set_offset(0)
+        self.left_host.show()
+        if self.left_panel.parent() is not self.left_host:
+            self.left_panel.setParent(self.left_host)
+        self.left_panel.setGraphicsEffect(None)
+        self.left_panel.show()
+
+        self.moves_card.setGraphicsEffect(None)
+        self.moves_host.set_offset(0)
+        self.moves_host.show()
+        self.moves_card.show()
+
+        # Принудительно раскладываем всё и даём вложенным лейаутам завершиться.
+        self._on_sidebar_animation_step()
+        if self.layout() is not None:
+            self.layout().activate()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+        QApplication.processEvents()
+        self._on_sidebar_animation_step()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+
+        def rect_in_root(widget: QWidget) -> QRect:
+            pos = widget.mapTo(root, QPoint(0, 0))
+            return QRect(int(pos.x()), int(pos.y()), int(widget.width()), int(widget.height()))
+
+        return {
+            "card": rect_in_root(card),
+            "left": rect_in_root(self.left_panel),
+            "moves": rect_in_root(self.moves_card),
+        }
+
+    def _start_intro_animation(self) -> None:
+        """Плавно переносит карточку в сайдбар и выводит доску снизу вверх."""
+        if not self._start_screen_active or self._intro_animating:
+            return
+        self._start_screen_active = False
+        self._intro_animating = True
+
+        card = self.play_card
+        root = self.root
+        start_rect = card.geometry()
+
+        # Сначала получаем точные финальные координаты из настоящего лейаута.
+        targets = self._measure_intro_targets()
+        card_target = targets["card"]
+        left_target = targets["left"]
+        moves_target = targets["moves"]
+
+        # Вынимаем анимируемые виджеты из лейаута на время перелёта.
+        self.play_card_host_layout.removeWidget(card)
+        card.setParent(root)
+        card.setGeometry(start_rect)
+        card.show()
+        card.raise_()
+
+        # Возвращаем сайдбар к нулевой ширине — отсюда начнётся раскрытие панели.
+        self.sidebar.setMinimumWidth(0)
+        self.sidebar.setMaximumWidth(0)
+        self._on_sidebar_animation_step()
+        self.sidebar_btn.setEnabled(False)
+
+        # Левая колонка стартует сразу под нижней границей окна.
+        left_start = QRect(left_target.x(), root.height(), left_target.width(), left_target.height())
+        self.left_host.set_offset(0)
+        self.left_panel.setParent(root)
+        self.left_panel.setGeometry(left_start)
+        left_effect = QGraphicsOpacityEffect(self.left_panel)
+        left_effect.setOpacity(0.0)
+        self.left_panel.setGraphicsEffect(left_effect)
+        self.left_panel.show()
+        self.left_panel.raise_()
+
+        # «Ходы партии» стартуют на 36 px ниже финальной позиции и прозрачными.
+        moves_start = QRect(
+            moves_target.x(),
+            moves_target.y() + MOVES_INTRO_OFFSET,
+            moves_target.width(),
+            moves_target.height(),
+        )
+        moves_effect = QGraphicsOpacityEffect(self.moves_card)
+        moves_effect.setOpacity(0.0)
+        self.moves_card.setGraphicsEffect(moves_effect)
+        self.moves_card.setParent(root)
+        self.moves_card.setGeometry(moves_start)
+        self.moves_card.show()
+        self.moves_card.raise_()
+
+        self._intro_opacity_left = left_effect
+        self._intro_opacity_moves = moves_effect
+
+        group = QParallelAnimationGroup(self)
+
+        min_anim = QPropertyAnimation(self.sidebar, b"minimumWidth")
+        max_anim = QPropertyAnimation(self.sidebar, b"maximumWidth")
+        for anim in (min_anim, max_anim):
+            anim.setDuration(INTRO_ANIM_MS)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.setStartValue(0)
+            anim.setEndValue(SIDEBAR_WIDTH)
+            anim.valueChanged.connect(self._on_sidebar_animation_step)
+            group.addAnimation(anim)
+
+        card_anim = QPropertyAnimation(card, b"geometry")
+        card_anim.setDuration(INTRO_ANIM_MS)
+        card_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        card_anim.setStartValue(start_rect)
+        card_anim.setEndValue(card_target)
+        group.addAnimation(card_anim)
+
+        left_anim = QPropertyAnimation(self.left_panel, b"geometry")
+        left_anim.setDuration(INTRO_ANIM_MS)
+        left_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        left_anim.setStartValue(left_start)
+        left_anim.setEndValue(left_target)
+        group.addAnimation(left_anim)
+
+        left_opacity_anim = QPropertyAnimation(left_effect, b"opacity")
+        left_opacity_anim.setDuration(INTRO_ANIM_MS)
+        left_opacity_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        left_opacity_anim.setStartValue(0.0)
+        left_opacity_anim.setEndValue(1.0)
+        group.addAnimation(left_opacity_anim)
+
+        # «Ходы партии» синхронно проявляются и выезжают снизу вверх.
+        moves_opacity_anim = QPropertyAnimation(moves_effect, b"opacity")
+        moves_opacity_anim.setDuration(INTRO_ANIM_MS)
+        moves_opacity_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        moves_opacity_anim.setStartValue(0.0)
+        moves_opacity_anim.setEndValue(1.0)
+        group.addAnimation(moves_opacity_anim)
+
+        moves_slide_anim = QPropertyAnimation(self.moves_card, b"geometry")
+        moves_slide_anim.setDuration(INTRO_ANIM_MS)
+        moves_slide_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        moves_slide_anim.setStartValue(moves_start)
+        moves_slide_anim.setEndValue(moves_target)
+        group.addAnimation(moves_slide_anim)
+
+        group.finished.connect(self._on_intro_animation_finished)
+        self._intro_group = group
+        group.start()
+
+    def _on_intro_animation_finished(self) -> None:
+        if not self._intro_animating:
+            return
+        self._finish_normal_layout()
+        self._refresh_position_view(animate=False)
 
     # ======================================================================
     # Движки
@@ -992,6 +1338,13 @@ class MainWindow(QMainWindow):
         return diff
 
     def _refresh_play_card(self) -> None:
+        if self._start_screen_active or self._intro_animating:
+            self.play_card.set_secondary_mode("resign", enabled=False)
+            self.play_card.set_undo_enabled(False)
+            if self._start_screen_active:
+                self.play_card.set_game_actions_visible(False)
+            return
+        self.play_card.set_game_actions_visible(True)
         play = self.play
         if play.over:
             self.play_card.set_secondary_mode("review", enabled=bool(play.records))
@@ -1084,6 +1437,8 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if self._start_screen_active and not self._intro_animating:
+            self._position_start_card()
         if self.toast.isVisible():
             self.toast.reposition()
 
@@ -1115,6 +1470,8 @@ class MainWindow(QMainWindow):
         self.board_area.hide_result()
         self._refresh_all(rebuild=True)
         self.sounds.play("game-start")
+        if self._start_screen_active and not self._intro_animating:
+            self._start_intro_animation()
         if self.play_state == "failed":
             self.play.engine_error = True
             self._show_play_banner()
@@ -1124,6 +1481,8 @@ class MainWindow(QMainWindow):
         self._ensure_engine_turn()
 
     def _ensure_engine_turn(self) -> None:
+        if self._start_screen_active:
+            return
         play = self.play
         if play.over or play.engine_error or play.thinking:
             return
@@ -1339,6 +1698,8 @@ class MainWindow(QMainWindow):
             self._new_play_game()
 
     def _on_resign(self) -> None:
+        if self._start_screen_active or self._intro_animating:
+            return
         play = self.play
         if self.mode != "play" or play.over or play.engine_error:
             return
@@ -1442,6 +1803,8 @@ class MainWindow(QMainWindow):
 
     def _on_undo(self) -> None:
         """Отменяет ход игрока вместе с ответом (или отложенным ходом) Stockfish."""
+        if self._start_screen_active or self._intro_animating:
+            return
         play = self.play
         if self.mode != "play" or not play.records or self._undo_animating:
             return
@@ -1512,7 +1875,7 @@ class MainWindow(QMainWindow):
     def _on_side_changed(self, side: str) -> None:
         self.settings.human_color = side
         self._schedule_save()
-        if self.mode == "play":
+        if self.mode == "play" and not self._start_screen_active and not self._intro_animating:
             self._new_play_game()
 
     def _flip_board(self) -> None:
@@ -1537,7 +1900,7 @@ class MainWindow(QMainWindow):
         self._sidebar_max_anim = max_anim
 
     def _toggle_sidebar(self) -> None:
-        if self._sidebar_animating:
+        if self._sidebar_animating or self._start_screen_active or self._intro_animating:
             return
         self._set_sidebar_visible(not self._sidebar_visible)
 
@@ -1636,6 +1999,10 @@ class MainWindow(QMainWindow):
         if mode == self.mode:
             self._sync_mode_buttons()
             return
+        if self._start_screen_active or self._intro_animating:
+            # Переход в «Разбор партии» (или прерывание анимации старта) —
+            # сразу показываем обычный интерфейс без стартового экрана.
+            self._dismiss_start_screen()
         if self.mode == "review" and mode == "play":
             # Пакетный анализ останавливаем; при возврате он возобновится.
             if self.analysis_thread is not None:
