@@ -5,7 +5,16 @@ import random
 from typing import Any
 
 import chess
-from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
+from PyQt6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QParallelAnimationGroup,
+    QPoint,
+    QPropertyAnimation,
+    QSize,
+    Qt,
+    QTimer,
+)
 from PyQt6.QtGui import QIcon, QKeyEvent, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -70,6 +79,8 @@ LIVE_TIME_LIMIT = 1.8
 NAV_TIME_LIMIT = 1.2
 BATCH_TIME_LIMIT = 1.0
 ENGINE_MOVE_TIME = 0.8
+SIDEBAR_WIDTH = 384
+SIDEBAR_ANIM_MS = 240
 
 PIECE_VALUES = {
     chess.PAWN: 1,
@@ -117,6 +128,34 @@ class _BoardAlignedBar(QWidget):
         self._bar.setGeometry(x, 0, max(1, board.width()), max(1, self.height()))
 
 
+class _SidebarClip(QWidget):
+    """Контейнер правой панели: анимирует ширину, обрезая контент фиксированной ширины."""
+
+    def __init__(self, content: QWidget, width: int, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._content = content
+        self._content_width = width
+        self.setObjectName("SidebarClip")
+        self.setStyleSheet("QWidget#SidebarClip { background: transparent; border: none; }")
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self.setMinimumWidth(width)
+        self.setMaximumWidth(width)
+        content.setParent(self)
+        content.setFixedWidth(width)
+        content.show()
+        self._sync_content()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(self._content_width, self._content.sizeHint().height())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_content()
+
+    def _sync_content(self) -> None:
+        self._content.setGeometry(0, 0, self._content_width, max(0, self.height()))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, settings: AppSettings | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -135,6 +174,10 @@ class MainWindow(QMainWindow):
         self._moves_sig: tuple | None = None
         self._undo_animating: bool = False
         self._sidebar_visible: bool = True
+        self._sidebar_animating: bool = False
+        self._sidebar_anim_group: QParallelAnimationGroup | None = None
+        self._sidebar_min_anim: QPropertyAnimation | None = None
+        self._sidebar_max_anim: QPropertyAnimation | None = None
         self._player_bar_slots: list[_BoardAlignedBar] = []
 
         # ---- Движки ----------------------------------------------------------
@@ -185,6 +228,7 @@ class MainWindow(QMainWindow):
         body = QHBoxLayout()
         body.setSpacing(14)
         body.setContentsMargins(0, 0, 0, 0)
+        self._body_layout = body
 
         # ---- Левая колонка: игроки, доска, навигация --------------------------
         left = QVBoxLayout()
@@ -215,6 +259,7 @@ class MainWindow(QMainWindow):
         self.sidebar = self._build_sidebar()
         body.addWidget(self.sidebar)
         root_layout.addLayout(body, 1)
+        self._setup_sidebar_animation()
 
         self.toast = Toast(root)
 
@@ -379,9 +424,10 @@ class MainWindow(QMainWindow):
         return self.nav_bar
 
     def _build_sidebar(self) -> QWidget:
-        wrap = QWidget()
-        wrap.setFixedWidth(384)
-        outer = QVBoxLayout(wrap)
+        content = QWidget()
+        content.setObjectName("SidebarContent")
+        content.setFixedWidth(SIDEBAR_WIDTH)
+        outer = QVBoxLayout(content)
         outer.setContentsMargins(0, 0, 0, 0)
 
         scroll = QScrollArea()
@@ -430,7 +476,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.moves_card, 1)
 
         self.review_card.show_empty()
-        return wrap
+        return _SidebarClip(content, SIDEBAR_WIDTH)
 
     # ======================================================================
     # Движки
@@ -1476,22 +1522,102 @@ class MainWindow(QMainWindow):
     # ======================================================================
     # Правая панель (режим фокуса)
     # ======================================================================
+    def _setup_sidebar_animation(self) -> None:
+        group = QParallelAnimationGroup(self)
+        min_anim = QPropertyAnimation(self.sidebar, b"minimumWidth")
+        max_anim = QPropertyAnimation(self.sidebar, b"maximumWidth")
+        for anim in (min_anim, max_anim):
+            anim.setDuration(SIDEBAR_ANIM_MS)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.valueChanged.connect(self._on_sidebar_animation_step)
+            group.addAnimation(anim)
+        group.finished.connect(self._on_sidebar_animation_finished)
+        self._sidebar_anim_group = group
+        self._sidebar_min_anim = min_anim
+        self._sidebar_max_anim = max_anim
+
     def _toggle_sidebar(self) -> None:
+        if self._sidebar_animating:
+            return
         self._set_sidebar_visible(not self._sidebar_visible)
 
     def _set_sidebar_visible(self, visible: bool) -> None:
         visible = bool(visible)
+        if self._sidebar_animating or visible == self._sidebar_visible:
+            return
         self._sidebar_visible = visible
-        self.sidebar.setVisible(visible)
         self._update_sidebar_button()
+        self._start_sidebar_animation(visible)
+
+    def _start_sidebar_animation(self, visible: bool) -> None:
+        group = self._sidebar_anim_group
+        min_anim = self._sidebar_min_anim
+        max_anim = self._sidebar_max_anim
+        if group is None or min_anim is None or max_anim is None:
+            self.sidebar.setVisible(visible)
+            self._on_sidebar_animation_finished()
+            return
+
+        self._sidebar_animating = True
+        self.sidebar_btn.setEnabled(False)
+
+        if visible:
+            # Панель появляется из-за правого края и плавно занимает свою ширину.
+            self.sidebar.setMinimumWidth(0)
+            self.sidebar.setMaximumWidth(0)
+            if self.sidebar.isHidden():
+                self.sidebar.show()
+            start, end = 0, SIDEBAR_WIDTH
+        else:
+            start = max(self.sidebar.minimumWidth(), self.sidebar.maximumWidth())
+            if self.sidebar.isHidden() or start <= 0:
+                self._on_sidebar_animation_finished()
+                return
+            start = min(start, SIDEBAR_WIDTH)
+            self.sidebar.setMinimumWidth(start)
+            self.sidebar.setMaximumWidth(start)
+            end = 0
+
+        min_anim.setStartValue(start)
+        min_anim.setEndValue(end)
+        max_anim.setStartValue(start)
+        max_anim.setEndValue(end)
+        self.sidebar.setMinimumWidth(start)
+        self.sidebar.setMaximumWidth(start)
+        self._on_sidebar_animation_step()
+        group.start()
+
+    def _on_sidebar_animation_step(self, *_args) -> None:
+        """Синхронно пересчитывает вёрстку, доску и плашки на каждом кадре анимации."""
+        self.sidebar.updateGeometry()
+        body = self._body_layout
+        body.invalidate()
+        body.activate()
         layout = self.root.layout()
         if layout is not None:
             layout.invalidate()
             layout.activate()
+        self.board_area.updateGeometry()
+        self.board_area.update()
         for slot in self._player_bar_slots:
             slot._sync()
         if self.toast.isVisible():
             self.toast.reposition()
+
+    def _on_sidebar_animation_finished(self) -> None:
+        self._sidebar_animating = False
+        if self._sidebar_visible:
+            self.sidebar.setMinimumWidth(SIDEBAR_WIDTH)
+            self.sidebar.setMaximumWidth(SIDEBAR_WIDTH)
+            if self.sidebar.isHidden():
+                self.sidebar.show()
+        else:
+            self.sidebar.setMinimumWidth(0)
+            self.sidebar.setMaximumWidth(0)
+            self.sidebar.hide()
+        self.sidebar_btn.setEnabled(True)
+        self._update_sidebar_button()
+        self._on_sidebar_animation_step()
 
     def _update_sidebar_button(self) -> None:
         if self._sidebar_visible:
