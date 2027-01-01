@@ -1,0 +1,25 @@
+# Виртуальное окружение и кэш Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Сборка PyInstaller
+build/
+dist/
+*.spec
+
+# Локальные настройки пользователя
+config/settings.json
+
+# Тяжёлый бинарник движка (скачивается install.bat или берётся из Releases)
+engine/*.exe
+
+# Прочий мусор ОС и редакторов
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.log
