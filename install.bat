@@ -1,5 +1,4 @@
 @echo off
-chcp 65001 >nul
 setlocal EnableExtensions
 cd /d "%~dp0"
 
@@ -9,34 +8,55 @@ set "SF_URL=https://github.com/official-stockfish/Stockfish/releases/latest/down
 set "SF_ZIP=%TEMP%\stockfish-windows-x86-64-universal.zip"
 set "SF_DIR=%TEMP%\stockfish-windows-x86-64-universal-extract"
 
-echo [1/3] Создание виртуального окружения .venv...
+echo [1/3] Creating Python virtual environment .venv...
 if not exist "%PY%" (
-    py -3 -m venv .venv 2>nul || python -m venv .venv
+    py -3 -m venv .venv 2>nul
 )
 if not exist "%PY%" (
-    echo Не удалось создать окружение. Установите Python 3.10+ и повторите запуск.
+    python -m venv .venv 2>nul
+)
+if not exist "%PY%" (
+    python3 -m venv .venv 2>nul
+)
+if not exist "%PY%" (
+    for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do (
+        if not exist "%PY%" if exist "%%~D\python.exe" "%%~D\python.exe" -m venv .venv 2>nul
+    )
+)
+if not exist "%PY%" (
+    for /d %%D in ("%ProgramFiles%\Python3*") do (
+        if not exist "%PY%" if exist "%%~D\python.exe" "%%~D\python.exe" -m venv .venv 2>nul
+    )
+)
+if not exist "%PY%" (
+    for /d %%D in ("C:\Python3*") do (
+        if not exist "%PY%" if exist "%%~D\python.exe" "%%~D\python.exe" -m venv .venv 2>nul
+    )
+)
+if not exist "%PY%" (
+    echo Failed to create the virtual environment. Install Python 3.10+ and try again.
     pause
     exit /b 1
 )
 
-echo [2/3] Установка зависимостей из requirements.txt...
+echo [2/3] Installing dependencies from requirements.txt...
 "%PY%" -m pip install --upgrade pip
 if errorlevel 1 (
-    echo Не удалось обновить pip. Проверьте подключение к интернету.
+    echo Failed to upgrade pip. Check your internet connection.
     pause
     exit /b 1
 )
 "%PY%" -m pip install -r requirements.txt
 if errorlevel 1 (
-    echo Не удалось установить зависимости из requirements.txt.
+    echo Failed to install dependencies from requirements.txt.
     pause
     exit /b 1
 )
 
-echo [3/3] Проверка движка Stockfish...
+echo [3/3] Checking Stockfish engine...
 if not exist "%SF_DEST%" (
     if not exist "%CD%\engine" mkdir "%CD%\engine"
-    echo Файл engine\stockfish.exe не найден - скачиваем Stockfish для Windows...
+    echo engine\stockfish.exe not found - downloading Stockfish for Windows...
     powershell -NoProfile -ExecutionPolicy Bypass -Command ^
         "$ErrorActionPreference = 'Stop';" ^
         "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;" ^
@@ -57,23 +77,23 @@ if not exist "%SF_DEST%" (
         "Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue;" ^
         "Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue;"
     if errorlevel 1 (
-        echo Не удалось скачать или распаковать Stockfish.
-        echo Скачайте архив вручную: https://github.com/official-stockfish/Stockfish/releases/latest
-        echo Распакуйте его и положите бинарник как engine\stockfish.exe, затем повторите install.bat.
+        echo Failed to download or extract Stockfish.
+        echo Download the archive manually: https://github.com/official-stockfish/Stockfish/releases/latest
+        echo Extract it and save the engine binary as engine\stockfish.exe, then run install.bat again.
         pause
         exit /b 1
     )
     if not exist "%SF_DEST%" (
-        echo Не удалось найти engine\stockfish.exe после распаковки архива.
+        echo Failed to locate engine\stockfish.exe after extracting the archive.
         pause
         exit /b 1
     )
-    echo Stockfish установлен в engine\stockfish.exe.
+    echo Stockfish installed to engine\stockfish.exe.
 ) else (
-    echo engine\stockfish.exe уже на месте.
+    echo engine\stockfish.exe is already present.
 )
 
 echo.
-echo Готово! Запускайте приложение через run.bat.
+echo Done! Start the application with run.bat.
 pause
 exit /b 0
