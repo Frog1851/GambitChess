@@ -26,6 +26,3 @@
 assets/** linguist-vendored
 pieces/** linguist-vendored
 boards/** linguist-vendored
-*.ts linguist-detectable=true
-*.tsx linguist-detectable=true
-*.rs linguist-detectable=true
