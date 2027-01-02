@@ -22,8 +22,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag_name || github.ref }}
 
       - name: Install system dependencies
         run: |
@@ -46,8 +44,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: npm
+          node-version: 22
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -65,7 +62,7 @@ jobs:
           workdir="$(mktemp -d)"
 
           release_json="$(curl -fsSL -H 'User-Agent: GambitChess-CI' \
-            https://api.github.com/repos/official-stockfish/Stockfish/releases/latest)"
+            https://github.com)"
 
           asset_url="$(printf '%s' "$release_json" | jq -r '
             [.assets[] | select(.name | test("(linux|ubuntu).*x86[-_]64"; "i"))] as $assets
@@ -114,7 +111,7 @@ jobs:
           ls -lh src-tauri/binaries/stockfish-x86_64-unknown-linux-gnu
 
       - name: Install npm dependencies
-        run: npm ci
+        run: npm install --legacy-peer-deps
 
       - name: Build AppImage and .deb
         env:
