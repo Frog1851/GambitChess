@@ -23,6 +23,7 @@ import type {
   MoveRecord,
   ParsedGame,
   PlaySession,
+  RecentGame,
   ReviewSession,
 } from './types';
 import { START_FEN } from './types';
@@ -374,6 +375,93 @@ function formatMoveLabel(rec: MoveRecord): string {
     : `${rec.moveNumber}... ${rec.san}`;
 }
 
+function escapePgnHeader(value: string): string {
+  return String(value || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]+/g, ' ');
+}
+
+function wrapPgnMovetext(tokens: string[], width = 80): string {
+  const lines: string[] = [];
+  let line = '';
+  for (const token of tokens) {
+    if (!line) {
+      line = token;
+    } else if (line.length + 1 + token.length <= width) {
+      line += ` ${token}`;
+    } else {
+      lines.push(line);
+      line = token;
+    }
+  }
+  if (line) lines.push(line);
+  return lines.join('\n');
+}
+
+function playedGameSides(play: PlaySession, gameKind: GameMode): { eventName: string; white: string; black: string } {
+  const engineName = `Stockfish (${play.elo} ELO)`;
+  if (gameKind === 'online') {
+    const localIsWhite = play.humanColor === 'w';
+    return {
+      eventName: 'Онлайн-партия P2P',
+      white: localIsWhite ? 'Вы' : 'Соперник',
+      black: localIsWhite ? 'Соперник' : 'Вы',
+    };
+  }
+  if (gameKind === 'local') {
+    return { eventName: 'Партия вдвоём за одним ПК', white: 'Белые', black: 'Чёрные' };
+  }
+  return {
+    eventName: 'Матч со Stockfish',
+    white: play.humanColor === 'w' ? 'Вы' : engineName,
+    black: play.humanColor === 'b' ? 'Вы' : engineName,
+  };
+}
+
+function buildPlayedPgn(play: PlaySession, gameKind: GameMode, resultValue: string): string {
+  const { eventName, white, black } = playedGameSides(play, gameKind);
+  const now = new Date();
+  const dateTag = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(
+    now.getDate(),
+  ).padStart(2, '0')}`;
+  const result = resultValue || '*';
+  const headers: [string, string][] = [
+    ['Event', eventName],
+    ['Site', 'GambitChess'],
+    ['Date', dateTag],
+    ['Round', '-'],
+    ['White', white],
+    ['Black', black],
+    ['Result', result],
+  ];
+  if (play.timeControlId && play.timeControlId !== 'none') {
+    headers.push(['TimeControl', play.timeControlId]);
+  }
+  const headerText = headers
+    .map(([key, value]) => `[${key} "${escapePgnHeader(value)}"]`)
+    .join('\n');
+  const moveTokens: string[] = [];
+  for (const rec of play.records) {
+    if (rec.turnBefore === 'w') moveTokens.push(`${rec.moveNumber}.`);
+    moveTokens.push(rec.san || rec.uci);
+  }
+  moveTokens.push(result);
+  return `${headerText}\n\n${wrapPgnMovetext(moveTokens)}\n`;
+}
+
+function makeRecentGame(play: PlaySession, gameKind: GameMode): RecentGame {
+  const { white, black } = playedGameSides(play, gameKind);
+  const result = play.result || '*';
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    playedAt: new Date().toISOString(),
+    mode: gameKind,
+    result,
+    resultTitle: play.resultTitle || '',
+    white,
+    black,
+    pgn: buildPlayedPgn(play, gameKind, result),
+  };
+}
+
 export default function App() {
   const [, forceRender] = useReducer((x: number) => x + 1, 0);
   const rerender = useCallback(() => forceRender(), []);
@@ -392,6 +480,9 @@ export default function App() {
   const [pgnOpen, setPgnOpen] = useState(false);
   const pgnOpenRef = useRef(false);
   pgnOpenRef.current = pgnOpen;
+  const [recentGames, setRecentGames] = useState<RecentGame[]>([]);
+  const recentGamesRef = useRef<RecentGame[]>([]);
+  const lastSavedPlayRef = useRef<PlaySession | null>(null);
   const [pendingModeSwitch, setPendingModeSwitch] = useState<GameMode | null>(null);
 
   useEffect(() => {
@@ -552,6 +643,16 @@ export default function App() {
   function showToast(text: string, kind: ToastKind = 'info') {
     toastIdRef.current += 1;
     setToast({ id: toastIdRef.current, text, kind });
+  }
+
+  function savePlayedGameToHistory(play: PlaySession, gameKind: GameMode = gameModeRef.current) {
+    if (!play.records.length || lastSavedPlayRef.current === play) return;
+    lastSavedPlayRef.current = play;
+    const game = makeRecentGame(play, gameKind);
+    const next = [game, ...recentGamesRef.current].slice(0, 20);
+    recentGamesRef.current = next;
+    setRecentGames(next);
+    api.saveRecentGames(next).catch(() => {});
   }
 
   function setGameModeBoth(next: GameMode) {
@@ -1841,6 +1942,7 @@ export default function App() {
       play.resultTitle = flagged === 'w' ? 'Время белых истекло' : 'Время чёрных истекло';
       play.resultSubtitle = `Победа ${winner === 'w' ? 'белых' : 'чёрных'} · ${resultDescription(result)}`;
     }
+    savePlayedGameToHistory(play, gameKind);
     soundsRef.current?.play('game-end');
     if (modeRef.current === 'play') {
       refreshPositionView(true);
@@ -2005,6 +2107,7 @@ export default function App() {
     play.resultTitle = title;
     play.resultSubtitle = subtitle;
     play.resultKind = kind;
+    savePlayedGameToHistory(play, gameKind);
   }
 
   function finishPlay(board: Chess) {
@@ -2432,6 +2535,7 @@ export default function App() {
     play.resultKind = won ? 'win' : 'lose';
     play.resultTitle = won ? 'Соперник сдался' : 'Вы сдались';
     play.resultSubtitle = `${resultDescription(result)} · Победа ${winner === 'w' ? 'белых' : 'чёрных'}`;
+    savePlayedGameToHistory(play, 'online');
     soundsRef.current?.play('game-end');
     if (modeRef.current === 'play') {
       refreshPositionView(true);
@@ -2452,6 +2556,7 @@ export default function App() {
     play.resultKind = 'draw';
     play.resultTitle = 'Ничья';
     play.resultSubtitle = 'По договорённости · 1/2-1/2';
+    savePlayedGameToHistory(play, 'online');
     soundsRef.current?.play('game-end');
     if (modeRef.current === 'play') {
       refreshPositionView(true);
@@ -2474,6 +2579,7 @@ export default function App() {
     play.resultKind = 'info';
     play.resultTitle = resigner === 'w' ? 'Сдались белые' : 'Сдались чёрные';
     play.resultSubtitle = `Победа ${winner === 'w' ? 'белых' : 'чёрных'} · ${resultDescription(result)}`;
+    savePlayedGameToHistory(play, 'local');
     soundsRef.current?.play('game-end');
     refreshPositionView(true);
     rerender();
@@ -2507,6 +2613,7 @@ export default function App() {
     play.resultKind = 'lose';
     play.resultTitle = 'Вы сдались';
     play.resultSubtitle = `${resultDescription(lost)}. Stockfish (${play.elo} ELO) засчитана победа — партию можно разобрать и найти решающие ошибки.`;
+    savePlayedGameToHistory(play, 'stockfish');
     soundsRef.current?.play('game-end');
     refreshPositionView();
     rerender();
@@ -2555,6 +2662,7 @@ export default function App() {
     play.resultTitle = '';
     play.resultSubtitle = '';
     play.resultKind = 'info';
+    if (lastSavedPlayRef.current === play) lastSavedPlayRef.current = null;
     if (play.timeInitialMs > 0) {
       play.clockRunning = true;
       play.lastTickMs = performance.now();
@@ -4143,7 +4251,20 @@ export default function App() {
       } catch {
         loaded = { ...DEFAULT_SETTINGS };
       }
+      let loadedRecent: RecentGame[] = [];
+      try {
+        const games = await api.loadRecentGames();
+        if (Array.isArray(games)) {
+          loadedRecent = games
+            .filter((game) => game && typeof game.pgn === 'string' && game.pgn.trim())
+            .slice(0, 20);
+        }
+      } catch {
+        loadedRecent = [];
+      }
       if (disposed) return;
+      recentGamesRef.current = loadedRecent;
+      setRecentGames(loadedRecent);
       const loadedRating = Number(loaded.puzzleRating);
       const loadedStreak = Number(loaded.puzzleStreak);
       settingsRef.current = {
@@ -4247,6 +4368,7 @@ export default function App() {
       onlineConnRef.current = null;
       const s = settingsRef.current;
       api.saveSettings(s).catch(() => {});
+      api.saveRecentGames(recentGamesRef.current).catch(() => {});
       api.shutdownEngines().catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -5018,6 +5140,7 @@ export default function App() {
       {pgnOpen && (
         <PgnDialog
           initialText={lastPgnTextRef.current}
+          recentGames={recentGames}
           onCancel={() => setPgnOpen(false)}
           onLoad={(parsed, raw) => {
             lastPgnTextRef.current = raw;

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import type { AppSettings, ParsedGame } from '../types';
+import type { AppSettings, GameMode, ParsedGame, RecentGame } from '../types';
 import {
   ACCENT_COLORS,
   BOARD_THEMES,
@@ -24,14 +25,44 @@ import { GSlider } from './ui';
 // ===========================================================================
 interface PgnDialogProps {
   initialText: string;
+  recentGames: RecentGame[];
   onCancel: () => void;
   onLoad: (parsed: ParsedGame, rawText: string) => void;
 }
 
-export function PgnDialog({ initialText, onCancel, onLoad }: PgnDialogProps) {
+type PgnTab = 'editor' | 'history';
+
+function recentModeLabel(mode: GameMode): string {
+  if (mode === 'online') return 'Онлайн с другом';
+  if (mode === 'local') return 'Вдвоём за одним ПК';
+  return 'Против Stockfish';
+}
+
+function formatRecentDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value || '—';
+  return date.toLocaleString('ru-RU', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function isPgnFileName(name: string): boolean {
+  return /\.(pgn|txt)$/i.test(name.trim());
+}
+
+export function PgnDialog({ initialText, recentGames, onCancel, onLoad }: PgnDialogProps) {
   const [text, setText] = useState(initialText);
   const [error, setError] = useState('');
+  const [tab, setTab] = useState<PgnTab>('editor');
+  const [dragOver, setDragOver] = useState(false);
   const editorRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const onLoadRef = useRef(onLoad);
+  onLoadRef.current = onLoad;
 
   useEffect(() => {
     editorRef.current?.focus();
@@ -60,6 +91,73 @@ export function PgnDialog({ initialText, onCancel, onLoad }: PgnDialogProps) {
     }
   };
 
+  const applyLoadedPgn = (rawText: string) => {
+    const content = rawText.replace(/^\uFEFF/, '');
+    setTab('editor');
+    setText(content);
+    setError('');
+    try {
+      const parsed = parsePgnText(content);
+      onLoadRef.current(parsed, content);
+    } catch (err) {
+      const message = err instanceof PgnError ? err.message : `Не удалось разобрать PGN: ${(err as Error).message}`;
+      setError(message);
+      window.setTimeout(() => editorRef.current?.focus(), 0);
+    }
+  };
+
+  const readPgnPath = async (path: string) => {
+    try {
+      const content = await api.readPgnFile(path);
+      applyLoadedPgn(content);
+    } catch (err) {
+      setTab('editor');
+      setError(`Не удалось прочитать файл: ${String((err as Error)?.message || err)}`);
+    }
+  };
+
+  const loadLocalFile = async (file: File) => {
+    if (!isPgnFileName(file.name)) {
+      setTab('editor');
+      setError('Выберите файл с расширением .pgn или .txt.');
+      return;
+    }
+    try {
+      const content = await file.text();
+      if (!content.trim()) {
+        setTab('editor');
+        setError('Файл пуст — выберите другой PGN.');
+        return;
+      }
+      applyLoadedPgn(content);
+    } catch {
+      setTab('editor');
+      setError(`Не удалось прочитать файл «${file.name}».`);
+    }
+  };
+
+  const pickFile = async () => {
+    setError('');
+    let chosen: string | null = null;
+    try {
+      const picked = await open({
+        multiple: false,
+        directory: false,
+        title: 'Выберите PGN-файл',
+        filters: [
+          { name: 'Шахматные партии (*.pgn, *.txt)', extensions: ['pgn', 'txt'] },
+          { name: 'Все файлы', extensions: ['*'] },
+        ],
+      });
+      if (typeof picked === 'string' && picked) chosen = picked;
+    } catch {
+      // В обычном браузере (вне Tauri) используем скрытый input.
+      fileInputRef.current?.click();
+      return;
+    }
+    if (chosen) await readPgnPath(chosen);
+  };
+
   const pasteFromClipboard = async () => {
     try {
       const clip = await navigator.clipboard.readText();
@@ -67,6 +165,7 @@ export function PgnDialog({ initialText, onCancel, onLoad }: PgnDialogProps) {
         setError('Буфер обмена пуст — скопируйте PGN с сайта и попробуйте снова.');
         return;
       }
+      setTab('editor');
       setText(clip.trim());
       setError('');
     } catch {
@@ -74,60 +173,236 @@ export function PgnDialog({ initialText, onCancel, onLoad }: PgnDialogProps) {
     }
   };
 
+  const loadRecentGame = (game: RecentGame) => {
+    setTab('editor');
+    setText(game.pgn);
+    setError('');
+    try {
+      const parsed = parsePgnText(game.pgn);
+      onLoadRef.current(parsed, game.pgn);
+    } catch (err) {
+      const message = err instanceof PgnError ? err.message : `Не удалось разобрать PGN: ${(err as Error).message}`;
+      setError(message);
+      window.setTimeout(() => editorRef.current?.focus(), 0);
+    }
+  };
+
+  // Перетаскивание файлов из проводника в Tauri (системные drag-drop события).
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    try {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          if (disposed || event.payload.type !== 'drop') return;
+          const paths = event.payload.paths || [];
+          const path = paths.find((item) => isPgnFileName(item)) || paths[0];
+          if (!path) return;
+          if (!isPgnFileName(path)) {
+            setTab('editor');
+            setError('Перетащите файл с расширением .pgn или .txt.');
+            return;
+          }
+          void readPgnPath(path);
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      /* вне Tauri — работает обычный HTML5 drag-and-drop */
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // При открытии истории фокус не нужен в скрытом поле.
+  useEffect(() => {
+    if (tab === 'editor') window.setTimeout(() => editorRef.current?.focus(), 0);
+  }, [tab]);
+
   return (
     <div className="modal-backdrop">
       <div className="dialog pgn-dialog" role="dialog" aria-modal="true">
         <div className="dialog-title">Загрузить партию из PGN</div>
         <div className="dialog-subtitle">
-          Вставьте запись с Chess.com, Lichess или любого другого сайта — Stockfish оценит каждый ход и
-          объяснит ошибки.
+          Вставьте запись с Chess.com, Lichess или любого другого сайта, выберите файл с диска или
+          откройте недавнюю партию — Stockfish оценит каждый ход и объяснит ошибки.
         </div>
-        <textarea
-          ref={editorRef}
-          className="text-input pgn-editor"
-          value={text}
-          spellCheck={false}
-          placeholder={
-            '[Event "Live Chess"]\n[White "PlayerOne"]\n[Black "PlayerTwo"]\n[Result "1-0"]\n\n' +
-            '1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 ... 1-0'
-          }
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.ctrlKey && (e.key === 'Enter' || e.key === 'Return')) {
-              e.preventDefault();
-              tryLoad();
-            }
-          }}
-        />
-        {error && <div className="error-label">{error}</div>}
-        <div className="pgn-footer">
+
+        <div className="settings-tabs pgn-tabs" role="tablist" aria-label="Способ загрузки PGN">
+          <div
+            className="settings-tabs-indicator"
+            style={{ '--tab-index': tab === 'editor' ? 0 : 1 } as CSSProperties}
+            aria-hidden="true"
+          />
           <button
             type="button"
-            className="btn-secondary"
-            title="Вставить текст из буфера обмена (Ctrl+V)"
-            onClick={pasteFromClipboard}
-          >
-            Вставить из буфера
-          </button>
-          <button
-            type="button"
-            className="btn-ghost"
-            title="Подставить «Оперную партию» Морфи (1858)"
+            role="tab"
+            aria-selected={tab === 'editor'}
+            className={`settings-tab${tab === 'editor' ? ' active' : ''}`}
             onClick={() => {
-              setText(SAMPLE_PGN);
+              setTab('editor');
               setError('');
             }}
           >
-            Пример партии
+            Вставить / Файл PGN
           </button>
-          <div className="flex-spacer" />
-          <button type="button" className="btn-secondary" onClick={onCancel}>
-            Отмена
-          </button>
-          <button type="button" className="btn-primary" onClick={tryLoad}>
-            Загрузить и разобрать
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'history'}
+            className={`settings-tab${tab === 'history' ? ' active' : ''}`}
+            onClick={() => {
+              setTab('history');
+              setError('');
+            }}
+          >
+            История партий{recentGames.length ? ` (${recentGames.length})` : ''}
           </button>
         </div>
+
+        {tab === 'editor' ? (
+          <>
+            <textarea
+              ref={editorRef}
+              className={`text-input pgn-editor${dragOver ? ' pgn-editor-dragover' : ''}`}
+              value={text}
+              spellCheck={false}
+              placeholder={
+                '[Event "Live Chess"]\n[White "PlayerOne"]\n[Black "PlayerTwo"]\n[Result "1-0"]\n\n' +
+                '1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 ... 1-0\n\n' +
+                'Сюда же можно перетащить файл .pgn или .txt'
+              }
+              onChange={(e) => setText(e.target.value)}
+              onDragOver={(e) => {
+                if (!e.dataTransfer?.types?.includes('Files')) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'copy';
+                if (!dragOver) setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                const file = e.dataTransfer?.files?.[0];
+                if (file) void loadLocalFile(file);
+              }}
+              onKeyDown={(e) => {
+                if (e.ctrlKey && (e.key === 'Enter' || e.key === 'Return')) {
+                  e.preventDefault();
+                  tryLoad();
+                }
+              }}
+            />
+            {error && <div className="error-label">{error}</div>}
+            <div className="pgn-footer">
+              <button
+                type="button"
+                className="btn-secondary"
+                title="Вставить текст из буфера обмена (Ctrl+V)"
+                onClick={pasteFromClipboard}
+              >
+                Вставить из буфера
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                title="Выбрать файл .pgn или .txt в проводнике"
+                onClick={() => void pickFile()}
+              >
+                Выбрать файл...
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                title="Подставить «Оперную партию» Морфи (1858)"
+                onClick={() => {
+                  setText(SAMPLE_PGN);
+                  setError('');
+                }}
+              >
+                Пример партии
+              </button>
+              <div className="flex-spacer" />
+              <button type="button" className="btn-secondary" onClick={onCancel}>
+                Отмена
+              </button>
+              <button type="button" className="btn-primary" onClick={tryLoad}>
+                Загрузить и разобрать
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="pgn-history" role="tabpanel">
+              {recentGames.length === 0 ? (
+                <div className="pgn-history-empty">
+                  <div className="pgn-history-empty-title">Сыгранных партий пока нет</div>
+                  <div className="pgn-history-empty-text">
+                    Завершите партию против Stockfish, онлайн-соперника или вдвоём за одним ПК —
+                    она появится здесь, и её можно будет открыть на разбор в один клик.
+                  </div>
+                </div>
+              ) : (
+                recentGames.map((game) => (
+                  <button
+                    key={game.id}
+                    type="button"
+                    className="pgn-history-row"
+                    title="Открыть партию на разбор"
+                    onClick={() => loadRecentGame(game)}
+                  >
+                    <div className="pgn-history-main">
+                      <div className="pgn-history-players">
+                        <span>{game.white || 'Белые'}</span>
+                        <span className="pgn-history-vs">—</span>
+                        <span>{game.black || 'Чёрные'}</span>
+                      </div>
+                      <div className="pgn-history-meta">
+                        <span>{recentModeLabel(game.mode)}</span>
+                        <span>·</span>
+                        <span>{formatRecentDate(game.playedAt)}</span>
+                        {game.resultTitle && (
+                          <>
+                            <span>·</span>
+                            <span>{game.resultTitle}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <div className={`pgn-history-result pgn-result-${(game.result || '*').replace(/[^0-9a-z]+/gi, '') || 'none'}`}>
+                      {game.result || '*'}
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+            {error && <div className="error-label">{error}</div>}
+            <div className="pgn-footer">
+              <div className="hint pgn-history-hint">Нажмите на партию, чтобы сразу открыть её на разбор.</div>
+              <div className="flex-spacer" />
+              <button type="button" className="btn-secondary" onClick={onCancel}>
+                Закрыть
+              </button>
+            </div>
+          </>
+        )}
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".pgn,.txt,text/plain"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (file) void loadLocalFile(file);
+          }}
+        />
       </div>
     </div>
   );

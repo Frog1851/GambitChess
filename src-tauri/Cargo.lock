@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "gambitchess"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "dirs 6.0.0",
  "rand",

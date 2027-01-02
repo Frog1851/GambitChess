@@ -1,8 +1,10 @@
 //! GambitChess v2.0 — бэкенд Tauri: Stockfish в скрытом фоне, настройки, команды.
 mod engine;
+mod recent;
 mod settings;
 
 use engine::EngineState;
+use recent::RecentGame;
 use settings::AppSettings;
 use std::path::Path;
 use tauri::{AppHandle, Manager, State};
@@ -129,6 +131,21 @@ fn file_exists(path: String) -> bool {
     !trimmed.is_empty() && Path::new(trimmed).is_file()
 }
 
+#[tauri::command]
+fn read_pgn_file(path: String) -> Result<String, String> {
+    recent::read_pgn_file(&path)
+}
+
+#[tauri::command]
+fn load_recent_games() -> Vec<RecentGame> {
+    recent::load_recent_games()
+}
+
+#[tauri::command]
+fn save_recent_games(games: Vec<RecentGame>) {
+    recent::save_recent_games(games);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -145,7 +162,10 @@ pub fn run() {
             cancel_analysis,
             request_play_move,
             shutdown_engines,
-            file_exists
+            file_exists,
+            read_pgn_file,
+            load_recent_games,
+            save_recent_games
         ])
         .build(tauri::generate_context!())
         .expect("ошибка при сборке приложения Tauri")

@@ -1,7 +1,7 @@
 // Мост к Rust-бэкенду Tauri: команды и события движка.
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { AppSettings, EngineInfo } from '../types';
+import type { AppSettings, EngineInfo, RecentGame } from '../types';
 
 export const api = {
   loadSettings: () => invoke<AppSettings>('load_settings'),
@@ -24,6 +24,9 @@ export const api = {
   ) => invoke<void>('request_play_move', { requestId, fen, elo, timeLimit, maxDelay }),
   shutdownEngines: () => invoke<void>('shutdown_engines'),
   fileExists: (path: string) => invoke<boolean>('file_exists', { path }),
+  readPgnFile: (path: string) => invoke<string>('read_pgn_file', { path }),
+  loadRecentGames: () => invoke<RecentGame[]>('load_recent_games'),
+  saveRecentGames: (games: RecentGame[]) => invoke<void>('save_recent_games', { games }),
 };
 
 export interface AnalysisFailedPayload {

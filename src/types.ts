@@ -144,6 +144,18 @@ export interface ParsedGame {
   errors: string[];
 }
 
+/** Запись локальной истории сыгранных партий (Документы/GambitChess/recent_games.json). */
+export interface RecentGame {
+  id: string;
+  playedAt: string;
+  mode: GameMode;
+  result: string;
+  resultTitle: string;
+  white: string;
+  black: string;
+  pgn: string;
+}
+
 export type BannerActionKey = 'settings' | 'review' | 'rematch' | 'newGame';
 
 export interface BannerAction {

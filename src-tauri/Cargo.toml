@@ -1,6 +1,6 @@
 [package]
 name = "gambitchess"
-version = "3.0.0"
+version = "3.0.1"
 description = "GambitChess — шахматы со Stockfish"
 authors = ["GambitChess"]
 edition = "2021"
