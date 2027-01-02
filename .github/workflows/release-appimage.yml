@@ -23,7 +23,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install system dependencies
+      - name: Install system dependencies and Stockfish
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -38,8 +38,16 @@ jobs:
             librsvg2-dev \
             patchelf \
             libfuse2 \
-            jq \
-            unzip
+            stockfish
+
+      - name: Setup Stockfish binary for Tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/binaries
+          sf_bin="$(command -v stockfish || echo /usr/games/stockfish)"
+          install -m 755 "$sf_bin" src-tauri/binaries/stockfish-x86_64-unknown-linux-gnu
+          ls -lh src-tauri/binaries/stockfish-x86_64-unknown-linux-gnu
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -53,62 +61,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-
-      - name: Download latest Stockfish for Linux x86_64
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p src-tauri/binaries
-          workdir="$(mktemp -d)"
-
-          release_json="$(curl -fsSL -H 'User-Agent: GambitChess-CI' \
-            https://github.com)"
-
-          asset_url="$(printf '%s' "$release_json" | jq -r '
-            [.assets[] | select(.name | test("(linux|ubuntu).*x86[-_]64"; "i"))] as $assets
-            | (
-                ($assets | map(select(.name | test("avx2"; "i"))) | first)
-                // ($assets | first)
-                // empty
-              )
-            | .browser_download_url // empty
-          ')"
-
-          if [ -z "$asset_url" ]; then
-            echo "Could not find a Linux x86_64 Stockfish asset in the latest release" >&2
-            exit 1
-          fi
-
-          echo "Downloading: $asset_url"
-          archive="$workdir/$(basename "$asset_url")"
-          curl -fsSL "$asset_url" -o "$archive"
-
-          case "$archive" in
-            *.tar.gz|*.tgz) tar -xzf "$archive" -C "$workdir" ;;
-            *.tar) tar -xf "$archive" -C "$workdir" ;;
-            *.zip) unzip -q "$archive" -d "$workdir" ;;
-            *)
-              echo "Unsupported Stockfish archive format: $archive" >&2
-              exit 1
-              ;;
-          esac
-
-          engine_bin="$(find "$workdir" -type f -size +1M -iname '*avx2*' | head -n 1 || true)"
-          if [ -z "$engine_bin" ]; then
-            engine_bin="$(find "$workdir" -type f -size +1M \( -iname '*x86-64*' -o -iname '*x64*' \) | head -n 1 || true)"
-          fi
-          if [ -z "$engine_bin" ]; then
-            engine_bin="$(find "$workdir" -type f -size +1M -iname 'stockfish*' | head -n 1 || true)"
-          fi
-          if [ -z "$engine_bin" ]; then
-            echo "Stockfish binary was not found inside $archive" >&2
-            find "$workdir" -type f -ls >&2
-            exit 1
-          fi
-
-          echo "Selected binary: $engine_bin"
-          install -m 755 "$engine_bin" src-tauri/binaries/stockfish-x86_64-unknown-linux-gnu
-          ls -lh src-tauri/binaries/stockfish-x86_64-unknown-linux-gnu
 
       - name: Install npm dependencies
         run: npm install --legacy-peer-deps
