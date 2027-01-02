@@ -233,9 +233,9 @@ const CLOSE_ANIM_MS = 200;
 type SettingsTab = 'app' | 'board' | 'pieces';
 
 const SETTINGS_TABS: { id: SettingsTab; label: string }[] = [
-  { id: 'app', label: 'Скин приложения' },
-  { id: 'board', label: 'Скин доски' },
-  { id: 'pieces', label: 'Скин фигур' },
+  { id: 'app', label: 'Тема приложения' },
+  { id: 'board', label: 'Тема доски' },
+  { id: 'pieces', label: 'Тема фигур' },
 ];
 
 export function SettingsDialog({
@@ -649,7 +649,7 @@ export function SettingsDialog({
               <>
                 <div className="settings-section">НАБОР ФИГУР · {PIECE_STYLES.length}</div>
                 <div className="hint">
-                  Скин фигур применяется сразу при выборе и сохраняется для следующих запусков.
+                  Тема фигур применяется сразу при выборе и сохраняется для следующих запусков.
                 </div>
                 <div className="options-grid options-grid-skin">
                   {PIECE_STYLES.map((style) => (

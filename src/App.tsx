@@ -19,6 +19,7 @@ import type {
   CategoryKey,
   Color,
   EngineInfo,
+  GameMode,
   MoveRecord,
   ParsedGame,
   PlaySession,
@@ -97,6 +98,17 @@ import { PgnDialog, SettingsDialog } from './components/Dialogs';
 import { Toast, type ToastKind, type ToastState } from './components/Toast';
 import { PuzzlesPanel, type PuzzleStatus } from './components/PuzzlesPanel';
 import { LearnPanel, type LearnTaskStatus } from './components/LearnPanel';
+import { OnlineChat, type ChatMessage } from './components/OnlineChat';
+import {
+  connectOnlineRoom,
+  generateRoomCode,
+  normalizeRoomCode,
+  type OnlineConfig,
+  type OnlineConnection,
+  type OnlineMessage,
+  type OnlineRole,
+  type OnlineStatus,
+} from './lib/online';
 
 const LIVE_TIME_LIMIT = 1.8;
 const NAV_TIME_LIMIT = 1.2;
@@ -116,6 +128,12 @@ const PUZZLE_MAX_RATING = 3000;
 const PUZZLE_OPPONENT_DELAY_MS = 420;
 const MODE_SWITCH_ANIM_MS = 240;
 const MODE_SWITCH_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const AUTO_ROTATE_DELAY_MS = 350;
+const AUTO_ROTATE_SPIN_MS = 500;
+const ONLINE_JOIN_TIMEOUT_MS = 15000;
+const ONLINE_HANDSHAKE_TIMEOUT_MS = 8000;
+const REACTION_LIFETIME_MS = 1800;
+const QUICK_REACTION_SET = new Set(['👏', '🔥', '😱', '🤔', '😂', '🤝']);
 
 const PIECE_VALUES: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
 
@@ -278,6 +296,16 @@ function engineColor(play: PlaySession): Color {
   return play.humanColor === 'w' ? 'b' : 'w';
 }
 
+function oppositeColor(color: Color): Color {
+  return color === 'w' ? 'b' : 'w';
+}
+
+interface ReactionBurst {
+  id: number;
+  emoji: string;
+  color: Color;
+}
+
 function materialDiff(board: Chess): number {
   let diff = 0;
   for (const row of board.board()) {
@@ -364,6 +392,19 @@ export default function App() {
   const [pgnOpen, setPgnOpen] = useState(false);
   const pgnOpenRef = useRef(false);
   pgnOpenRef.current = pgnOpen;
+  const [pendingModeSwitch, setPendingModeSwitch] = useState<GameMode | null>(null);
+
+  useEffect(() => {
+    if (!pendingModeSwitch) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setPendingModeSwitch(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pendingModeSwitch]);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastIdRef = useRef(0);
   const dismissToast = useCallback((id: number) => {
@@ -378,6 +419,63 @@ export default function App() {
   const exitingStartRef = useRef(false);
   const startExitRef = useRef<{ animations: Animation[]; timer: number | null } | null>(null);
   const [boardGeom, setBoardGeom] = useState({ left: 0, size: 0 });
+
+  // ---- Режимы игры и онлайн-комната ----
+  const [gameMode, setGameModeState] = useState<GameMode>('stockfish');
+  const gameModeRef = useRef<GameMode>('stockfish');
+  const [localAutoRotate, setLocalAutoRotateState] = useState(true);
+  const localAutoRotateRef = useRef(true);
+  const autoRotateTimerRef = useRef<number | null>(null);
+  const autoRotateDoneTimerRef = useRef<number | null>(null);
+  const autoRotateTokenRef = useRef(0);
+  const autoRotateSpinRef = useRef(false);
+
+  const [onlineStatus, setOnlineStatusState] = useState<OnlineStatus>('idle');
+  const onlineStatusRef = useRef<OnlineStatus>('idle');
+  const [onlineRoomCode, setOnlineRoomCodeState] = useState('');
+  const onlineRoomCodeRef = useRef('');
+  const [onlineRole, setOnlineRoleState] = useState<OnlineRole | null>(null);
+  const onlineRoleRef = useRef<OnlineRole | null>(null);
+  const [onlineError, setOnlineErrorState] = useState('');
+  const onlineErrorRef = useRef('');
+  const [joinCode, setJoinCodeState] = useState('');
+  const joinCodeRef = useRef('');
+  const [onlineCopied, setOnlineCopied] = useState(false);
+  const onlineCopiedTimerRef = useRef<number | null>(null);
+  const [onlineSide, setOnlineSideState] = useState<SideValue>('random');
+  const onlineSideRef = useRef<SideValue>('random');
+  const onlineConnRef = useRef<OnlineConnection | null>(null);
+  const onlinePeerIdRef = useRef<string | null>(null);
+  const onlineConfigRef = useRef<OnlineConfig>({ hostColor: 'w', timeControl: 'none' });
+  const onlineLocalColorRef = useRef<Color>('w');
+  const onlineActiveRef = useRef(false);
+  const onlineJoinTimerRef = useRef<number | null>(null);
+  const onlineHandshakeTimerRef = useRef<number | null>(null);
+  const onlineHandlersRef = useRef<{
+    onPeerJoin?: (peerId: string) => void;
+    onPeerLeave?: (peerId: string) => void;
+    onMessage?: (message: OnlineMessage, peerId: string) => void;
+  }>({});
+
+  // ---- Мини-чат и эмодзи-реакции ----
+  const [chatOpen, setChatOpenState] = useState(false);
+  const chatOpenRef = useRef(false);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [unreadChat, setUnreadChat] = useState(0);
+  const unreadChatRef = useRef(0);
+  const [reactions, setReactions] = useState<ReactionBurst[]>([]);
+  const reactionTimersRef = useRef<Map<number, number>>(new Map());
+  const reactionIdRef = useRef(0);
+
+  // ---- Предложения ничьей и реванша ----
+  const [incomingDraw, setIncomingDrawState] = useState(false);
+  const incomingDrawRef = useRef(false);
+  const [drawPending, setDrawPendingState] = useState(false);
+  const drawPendingRef = useRef(false);
+  const [incomingRematch, setIncomingRematchState] = useState(false);
+  const incomingRematchRef = useRef(false);
+  const [rematchPending, setRematchPendingState] = useState(false);
+  const rematchPendingRef = useRef(false);
 
   // ---- Модель (мутабельные ссылки, как в оригинальном Qt-приложении) ----
   const settingsRef = useRef<AppSettings>({ ...DEFAULT_SETTINGS });
@@ -456,6 +554,160 @@ export default function App() {
     setToast({ id: toastIdRef.current, text, kind });
   }
 
+  function setGameModeBoth(next: GameMode) {
+    gameModeRef.current = next;
+    setGameModeState(next);
+  }
+
+  function setOnlineStatusBoth(next: OnlineStatus) {
+    onlineStatusRef.current = next;
+    setOnlineStatusState(next);
+  }
+
+  function setOnlineRoomCodeBoth(next: string) {
+    onlineRoomCodeRef.current = next;
+    setOnlineRoomCodeState(next);
+  }
+
+  function setOnlineRoleBoth(next: OnlineRole | null) {
+    onlineRoleRef.current = next;
+    setOnlineRoleState(next);
+  }
+
+  function setOnlineErrorBoth(next: string) {
+    onlineErrorRef.current = next;
+    setOnlineErrorState(next);
+  }
+
+  function setJoinCodeBoth(next: string) {
+    joinCodeRef.current = next;
+    setJoinCodeState(next);
+  }
+
+  function setChatOpenBoth(next: boolean) {
+    chatOpenRef.current = next;
+    setChatOpenState(next);
+    if (next) {
+      unreadChatRef.current = 0;
+      setUnreadChat(0);
+    }
+  }
+
+  function setIncomingDrawBoth(next: boolean) {
+    incomingDrawRef.current = next;
+    setIncomingDrawState(next);
+  }
+
+  function setDrawPendingBoth(next: boolean) {
+    drawPendingRef.current = next;
+    setDrawPendingState(next);
+  }
+
+  function setIncomingRematchBoth(next: boolean) {
+    incomingRematchRef.current = next;
+    setIncomingRematchState(next);
+  }
+
+  function setRematchPendingBoth(next: boolean) {
+    rematchPendingRef.current = next;
+    setRematchPendingState(next);
+  }
+
+  function clearOnlineTimers() {
+    if (onlineJoinTimerRef.current !== null) {
+      window.clearTimeout(onlineJoinTimerRef.current);
+      onlineJoinTimerRef.current = null;
+    }
+    if (onlineHandshakeTimerRef.current !== null) {
+      window.clearTimeout(onlineHandshakeTimerRef.current);
+      onlineHandshakeTimerRef.current = null;
+    }
+    if (onlineCopiedTimerRef.current !== null) {
+      window.clearTimeout(onlineCopiedTimerRef.current);
+      onlineCopiedTimerRef.current = null;
+    }
+  }
+
+  function clearLocalRotateTimers() {
+    autoRotateTokenRef.current += 1;
+    autoRotateSpinRef.current = false;
+    if (autoRotateTimerRef.current !== null) {
+      window.clearTimeout(autoRotateTimerRef.current);
+      autoRotateTimerRef.current = null;
+    }
+    if (autoRotateDoneTimerRef.current !== null) {
+      window.clearTimeout(autoRotateDoneTimerRef.current);
+      autoRotateDoneTimerRef.current = null;
+    }
+  }
+
+  function clearReactionTimers() {
+    for (const timer of reactionTimersRef.current.values()) window.clearTimeout(timer);
+    reactionTimersRef.current.clear();
+    setReactions([]);
+  }
+
+  function resetOnlineNotices() {
+    setIncomingDrawBoth(false);
+    setDrawPendingBoth(false);
+    setIncomingRematchBoth(false);
+    setRematchPendingBoth(false);
+  }
+
+  function leaveOnlineRoom(resetChat = true) {
+    clearOnlineTimers();
+    try {
+      onlineConnRef.current?.leave();
+    } catch {
+      /* ignore */
+    }
+    onlineConnRef.current = null;
+    onlinePeerIdRef.current = null;
+    onlineActiveRef.current = false;
+    setOnlineStatusBoth('idle');
+    setOnlineRoleBoth(null);
+    setOnlineRoomCodeBoth('');
+    setOnlineErrorBoth('');
+    setOnlineCopied(false);
+    resetOnlineNotices();
+    if (resetChat) {
+      setChatOpenBoth(false);
+      setChatMessages([]);
+      unreadChatRef.current = 0;
+      setUnreadChat(0);
+      clearReactionTimers();
+    }
+  }
+
+  function playChatNotify() {
+    if (!settingsRef.current.sound) return;
+    try {
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(880, now);
+      osc.frequency.exponentialRampToValueAtTime(1244.5, now + 0.11);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.075, now + 0.022);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.26);
+      window.setTimeout(() => {
+        ctx.close().catch(() => {});
+      }, 420);
+    } catch {
+      /* звук не критичен */
+    }
+  }
+
   function playBoard(): Chess {
     return playChessRef.current;
   }
@@ -505,7 +757,9 @@ export default function App() {
 
   function hintsVisible(): boolean {
     if (modeRef.current === 'review') return true;
-    if (modeRef.current === 'play') return !!playRef.current.over;
+    if (modeRef.current === 'play') {
+      return !!playRef.current.over && gameModeRef.current === 'stockfish';
+    }
     return false;
   }
 
@@ -592,17 +846,23 @@ export default function App() {
     if (modeRef.current === 'play') {
       const play = playRef.current;
       const b = playBoard();
+      const gameKind = gameModeRef.current;
       const recs = play.records;
       const last: [string, string] | null = recs.length
         ? [recs[recs.length - 1].from, recs[recs.length - 1].to]
         : null;
+      const turnAllowed = gameKind === 'local' ? true : b.turn() === play.humanColor;
+      const onlineReady =
+        gameKind !== 'online' ||
+        (onlineActiveRef.current && onlineStatusRef.current === 'connected');
+      const engineBlocked = gameKind === 'stockfish' && (play.engineError || playStateRef.current === 'failed');
       const interactive =
         !play.over &&
-        !play.engineError &&
-        b.turn() === play.humanColor &&
+        !engineBlocked &&
+        turnAllowed &&
+        onlineReady &&
         !play.thinking &&
-        !undoAnimatingRef.current &&
-        playStateRef.current !== 'failed';
+        !undoAnimatingRef.current;
       applyMoveBadge();
       board.setPositionStatus(null);
       board.setBoard(b.fen(), last, interactive, orientationRef.current, '', '', animate, setupAnimation);
@@ -1407,7 +1667,7 @@ export default function App() {
   function handlePlayEngineFailed(message: string) {
     playStateRef.current = 'failed';
     playErrorRef.current = message || 'Не удалось запустить движок.';
-    if (modeRef.current === 'play') {
+    if (modeRef.current === 'play' && gameModeRef.current === 'stockfish') {
       playRef.current.engineError = true;
     }
     rerender();
@@ -1494,6 +1754,7 @@ export default function App() {
   }
 
   function handlePlayMoveReady(payload: PlayMoveReadyPayload) {
+    if (gameModeRef.current !== 'stockfish') return;
     const play = playRef.current;
     if (payload.request_id !== play.requestId || play.over) return;
     const board = playBoard();
@@ -1547,9 +1808,10 @@ export default function App() {
     return null;
   }
 
-  function handleFlagFall(flagged: Color) {
+  function handleFlagFall(flagged: Color, remote = false) {
     const play = playRef.current;
     if (play.over) return;
+    const gameKind = gameModeRef.current;
     if (flagged === 'w') play.whiteMs = 0;
     else play.blackMs = 0;
     play.over = true;
@@ -1557,14 +1819,28 @@ export default function App() {
     play.requestId += 1;
     play.clockRunning = false;
     play.timeForfeit = flagged;
+    if (gameKind === 'online' && !remote) {
+      sendOnlineMessage({ t: 'flag', color: flagged });
+    }
     const winner: Color = flagged === 'w' ? 'b' : 'w';
     const result = winner === 'w' ? '1-0' : '0-1';
-    const won = winner === play.humanColor;
     play.result = result;
-    play.resultKind = won ? 'win' : 'lose';
-    play.resultTitle = won ? 'Победа по времени' : 'Поражение по времени';
-    const who = flagged === play.humanColor ? 'Ваше время истекло' : 'Время Stockfish истекло';
-    play.resultSubtitle = `${who} · ${resultDescription(result)}`;
+    if (gameKind === 'stockfish' || gameKind === 'online') {
+      const won = winner === play.humanColor;
+      play.resultKind = won ? 'win' : 'lose';
+      play.resultTitle = won ? 'Победа по времени' : 'Поражение по времени';
+      const who =
+        flagged === play.humanColor
+          ? 'Ваше время истекло'
+          : gameKind === 'online'
+            ? 'Время соперника истекло'
+            : 'Время Stockfish истекло';
+      play.resultSubtitle = `${who} · ${resultDescription(result)}`;
+    } else {
+      play.resultKind = 'info';
+      play.resultTitle = flagged === 'w' ? 'Время белых истекло' : 'Время чёрных истекло';
+      play.resultSubtitle = `Победа ${winner === 'w' ? 'белых' : 'чёрных'} · ${resultDescription(result)}`;
+    }
     soundsRef.current?.play('game-end');
     if (modeRef.current === 'play') {
       refreshPositionView(true);
@@ -1611,6 +1887,7 @@ export default function App() {
   // Игровой режим
   // ======================================================================
   function ensureEngineTurn() {
+    if (gameModeRef.current !== 'stockfish') return;
     if (phaseRef.current === 'start') return;
     // Если игрок выбрал чёрные на стартовом экране, первый ход Stockfish
     // делается только после завершения анимации выезда доски.
@@ -1625,6 +1902,7 @@ export default function App() {
   }
 
   function requestEngineMove() {
+    if (gameModeRef.current !== 'stockfish') return;
     const play = playRef.current;
     if (play.over || play.engineError || playStateRef.current !== 'ready') return;
     const board = playBoard();
@@ -1671,6 +1949,7 @@ export default function App() {
 
   function fillPlayResult(board: Chess) {
     const play = playRef.current;
+    const gameKind = gameModeRef.current;
     const outcome = getOutcomeClaimDraw(board);
     play.over = true;
     play.thinking = false;
@@ -1694,13 +1973,30 @@ export default function App() {
         kind = 'draw';
         subtitle = `${resultDescription(result)} · ${termText}`;
       } else {
-        const won = outcome.winner === play.humanColor;
         result = outcome.winner === 'w' ? '1-0' : '0-1';
-        kind = won ? 'win' : 'lose';
-        if (outcome.termination === 'CHECKMATE') {
-          title = won ? 'Мат! Вы победили' : 'Мат. Победил Stockfish';
+        if (gameKind === 'local') {
+          kind = 'info';
+          if (outcome.termination === 'CHECKMATE') {
+            title = outcome.winner === 'w' ? 'Мат! Победа белых' : 'Мат! Победа чёрных';
+          } else {
+            title = outcome.winner === 'w' ? 'Победа белых' : 'Победа чёрных';
+          }
+        } else if (gameKind === 'online') {
+          const won = outcome.winner === play.humanColor;
+          kind = won ? 'win' : 'lose';
+          if (outcome.termination === 'CHECKMATE') {
+            title = won ? 'Мат! Вы победили' : 'Мат. Победил соперник';
+          } else {
+            title = won ? 'Вы победили' : 'Победил соперник';
+          }
         } else {
-          title = won ? 'Вы победили' : 'Победил Stockfish';
+          const won = outcome.winner === play.humanColor;
+          kind = won ? 'win' : 'lose';
+          if (outcome.termination === 'CHECKMATE') {
+            title = won ? 'Мат! Вы победили' : 'Мат. Победил Stockfish';
+          } else {
+            title = won ? 'Вы победили' : 'Победил Stockfish';
+          }
         }
         subtitle = `${termText} · ${resultDescription(result)}`;
       }
@@ -1719,8 +2015,104 @@ export default function App() {
     }
   }
 
+  function sendOnlineMessage(message: OnlineMessage) {
+    onlineConnRef.current?.send(message);
+  }
+
+  function scheduleLocalAutoRotate() {
+    if (gameModeRef.current !== 'local' || !localAutoRotateRef.current) return;
+    if (phaseRef.current !== 'game' || modeRef.current !== 'play') return;
+    if (autoRotateTimerRef.current !== null) {
+      window.clearTimeout(autoRotateTimerRef.current);
+      autoRotateTimerRef.current = null;
+    }
+    const token = autoRotateTokenRef.current + 1;
+    autoRotateTokenRef.current = token;
+    autoRotateTimerRef.current = window.setTimeout(() => {
+      autoRotateTimerRef.current = null;
+      if (token !== autoRotateTokenRef.current) return;
+      if (gameModeRef.current !== 'local' || !localAutoRotateRef.current) return;
+      if (phaseRef.current !== 'game' || modeRef.current !== 'play') return;
+      if (playRef.current.over) return;
+      const next = oppositeColor(orientationRef.current);
+      if (autoRotateDoneTimerRef.current !== null) {
+        window.clearTimeout(autoRotateDoneTimerRef.current);
+        autoRotateDoneTimerRef.current = null;
+      }
+      let completed = false;
+      const finishRotate = () => {
+        if (completed) return;
+        completed = true;
+        if (autoRotateDoneTimerRef.current !== null) {
+          window.clearTimeout(autoRotateDoneTimerRef.current);
+          autoRotateDoneTimerRef.current = null;
+        }
+        if (token !== autoRotateTokenRef.current) return;
+        autoRotateSpinRef.current = false;
+        orientationRef.current = next;
+        if (gameModeRef.current === 'local' && phaseRef.current === 'game' && modeRef.current === 'play') {
+          applyMoveBadge();
+          applyArrows();
+          rerender();
+        }
+      };
+      autoRotateDoneTimerRef.current = window.setTimeout(() => {
+        autoRotateDoneTimerRef.current = null;
+        finishRotate();
+      }, AUTO_ROTATE_SPIN_MS + 80);
+      autoRotateSpinRef.current = true;
+      boardRef.current?.spinTo(next, AUTO_ROTATE_SPIN_MS, finishRotate);
+    }, AUTO_ROTATE_DELAY_MS);
+  }
+
+  function applyOnlineRemoteMove(move: { from: string; to: string; promotion?: string }, whiteMs: number, blackMs: number) {
+    if (gameModeRef.current !== 'online' || !onlineActiveRef.current) return;
+    const play = playRef.current;
+    if (play.over) return;
+    const board = playBoard();
+    if (board.turn() === play.humanColor) return;
+    const found = findLegalMove(board, move);
+    if (!found) return;
+    const now = performance.now();
+    const record = makeRecord(board, found);
+    board.move({ from: found.from, to: found.to, promotion: found.promotion });
+    play.records.push(record);
+    movesVersionRef.current += 1;
+    play.requestId += 1;
+    play.thinking = false;
+    if (play.timeInitialMs > 0) {
+      if (Number.isFinite(whiteMs) && Number.isFinite(blackMs)) {
+        play.whiteMs = Math.max(0, whiteMs);
+        play.blackMs = Math.max(0, blackMs);
+      }
+      play.lastTickMs = now;
+    }
+    play.over = getOutcomeClaimDraw(board) !== null;
+    seedTerminalFen(record.fenAfter);
+    reclassify(play.records, record.fenBefore);
+    reclassify(play.records, record.fenAfter);
+    if (modeRef.current === 'play') {
+      playMoveSound(found, board, false);
+      requestLive();
+    }
+    if (play.over) {
+      if (modeRef.current === 'play') finishPlay(board);
+      else {
+        fillPlayResult(board);
+        rerender();
+      }
+      return;
+    }
+    if (modeRef.current === 'play') {
+      refreshBoard(true);
+      applyMoveBadge();
+      refreshEvalAndArrows();
+    }
+  }
+
   function applyPlayMove(move: Move) {
     const play = playRef.current;
+    const gameKind = gameModeRef.current;
     const now = performance.now();
     if (play.timeInitialMs > 0) {
       const flagged = settleActiveClock(now);
@@ -1743,6 +2135,16 @@ export default function App() {
       play.lastTickMs = now;
     }
     play.over = getOutcomeClaimDraw(board) !== null;
+    if (gameKind === 'online') {
+      sendOnlineMessage({
+        t: 'move',
+        from: record.from,
+        to: record.to,
+        ...(record.promotion ? { promotion: record.promotion } : {}),
+        whiteMs: play.whiteMs,
+        blackMs: play.blackMs,
+      });
+    }
     // Терминальную позицию проверяем только для нового FEN, а не для всей истории.
     seedTerminalFen(record.fenAfter);
     // Пересчитываем классификацию только нового хода (позиции до/после него).
@@ -1751,6 +2153,7 @@ export default function App() {
 
     if (modeRef.current === 'play') {
       playMoveSound(move, board, humanMoved);
+      requestLive();
     }
 
     if (play.over) {
@@ -1766,9 +2169,10 @@ export default function App() {
       refreshBoard(true);
       applyMoveBadge();
       refreshEvalAndArrows();
-      requestLive();
     }
-    if (board.turn() === engineColor(play)) {
+    if (gameKind === 'local') {
+      scheduleLocalAutoRotate();
+    } else if (gameKind === 'stockfish' && board.turn() === engineColor(play)) {
       requestEngineMove();
     }
   }
@@ -1785,9 +2189,15 @@ export default function App() {
     }
     if (modeRef.current !== 'play') return;
     const play = playRef.current;
-    if (play.over || play.engineError || play.thinking) return;
+    if (play.over || play.thinking) return;
+    const gameKind = gameModeRef.current;
+    if (gameKind === 'stockfish' && play.engineError) return;
+    if (gameKind === 'online') {
+      if (!onlineActiveRef.current || onlineStatusRef.current !== 'connected') return;
+    }
+    if (autoRotateSpinRef.current && gameKind === 'local') return;
     const board = playBoard();
-    if (board.turn() !== play.humanColor) return;
+    if (gameKind !== 'local' && board.turn() !== play.humanColor) return;
     let found: Move | undefined;
     try {
       found = (board.moves({ verbose: true }) as Move[]).find(
@@ -1843,6 +2253,47 @@ export default function App() {
 
   function newPlayGame(options?: { rematch?: boolean }) {
     if (exitingStartRef.current) return;
+    if (gameModeRef.current === 'online') return;
+    clearLocalRotateTimers();
+    boardRef.current?.cancelSpin?.();
+
+    if (gameModeRef.current === 'local') {
+      const settings = settingsRef.current;
+      const previousLocal = playRef.current;
+      const rematch = options?.rematch === true;
+      const wasStartLocal = phaseRef.current === 'start';
+      const reviewLocal = reviewRef.current;
+      if (reviewLocal.batchRunning) {
+        reviewLocal.batchRunning = false;
+        reviewLocal.batchId = 0;
+        api.cancelAnalysis().catch(() => {});
+      }
+      setModeBoth('play');
+      undoAnimatingRef.current = false;
+      boardRef.current?.cancelAnimation();
+      const tc = getTimeControl(rematch ? previousLocal.timeControlId : settings.timeControl);
+      const session = newPlaySession('w', 0);
+      session.timeControlId = tc.id;
+      session.timeInitialMs = tc.initialSec * 1000;
+      session.timeIncrementMs = tc.incrementSec * 1000;
+      session.whiteMs = session.timeInitialMs;
+      session.blackMs = session.timeInitialMs;
+      session.clockRunning = session.timeInitialMs > 0;
+      session.lastTickMs = performance.now();
+      playRef.current = session;
+      movesVersionRef.current += 1;
+      playChessRef.current = new Chess();
+      orientationRef.current = 'w';
+      boardRef.current?.clearUserMarks();
+      pendingFirstEngineMoveRef.current = false;
+      pendingBoardSyncRef.current = { animate: false };
+      if (wasStartLocal) startIntro();
+      else refreshAll(true);
+      soundsRef.current?.play('game-start');
+      rerender();
+      return;
+    }
+
     const settings = settingsRef.current;
     const previous = playRef.current;
     const rematch = options?.rematch === true;
@@ -1952,6 +2403,8 @@ export default function App() {
       needsRender: false,
       toast: null,
     };
+    clearLocalRotateTimers();
+    boardRef.current?.cancelSpin?.();
     boardRef.current?.cancelAnimation();
     const play = playRef.current;
     play.clockRunning = false;
@@ -1963,10 +2416,85 @@ export default function App() {
     setStartExitNonce(Date.now());
   }
 
+  function finishOnlineResign(resigner: Color) {
+    const play = playRef.current;
+    if (play.over) return;
+    play.over = true;
+    play.thinking = false;
+    play.requestId += 1;
+    play.clockRunning = false;
+    play.lastTickMs = performance.now();
+    play.timeForfeit = null;
+    const winner = oppositeColor(resigner);
+    const result = winner === 'w' ? '1-0' : '0-1';
+    const won = winner === play.humanColor;
+    play.result = result;
+    play.resultKind = won ? 'win' : 'lose';
+    play.resultTitle = won ? 'Соперник сдался' : 'Вы сдались';
+    play.resultSubtitle = `${resultDescription(result)} · Победа ${winner === 'w' ? 'белых' : 'чёрных'}`;
+    soundsRef.current?.play('game-end');
+    if (modeRef.current === 'play') {
+      refreshPositionView(true);
+      rerender();
+    }
+  }
+
+  function finishOnlineDraw() {
+    const play = playRef.current;
+    if (play.over) return;
+    play.over = true;
+    play.thinking = false;
+    play.requestId += 1;
+    play.clockRunning = false;
+    play.lastTickMs = performance.now();
+    play.timeForfeit = null;
+    play.result = '1/2-1/2';
+    play.resultKind = 'draw';
+    play.resultTitle = 'Ничья';
+    play.resultSubtitle = 'По договорённости · 1/2-1/2';
+    soundsRef.current?.play('game-end');
+    if (modeRef.current === 'play') {
+      refreshPositionView(true);
+      rerender();
+    }
+  }
+
+  function finishLocalResign(resigner: Color) {
+    const play = playRef.current;
+    if (play.over) return;
+    play.over = true;
+    play.thinking = false;
+    play.requestId += 1;
+    play.clockRunning = false;
+    play.lastTickMs = performance.now();
+    play.timeForfeit = null;
+    const winner = oppositeColor(resigner);
+    const result = winner === 'w' ? '1-0' : '0-1';
+    play.result = result;
+    play.resultKind = 'info';
+    play.resultTitle = resigner === 'w' ? 'Сдались белые' : 'Сдались чёрные';
+    play.resultSubtitle = `Победа ${winner === 'w' ? 'белых' : 'чёрных'} · ${resultDescription(result)}`;
+    soundsRef.current?.play('game-end');
+    refreshPositionView(true);
+    rerender();
+  }
+
   function onResign() {
     if (phaseRef.current !== 'game') return;
     const play = playRef.current;
-    if (modeRef.current !== 'play' || play.over || play.engineError) return;
+    if (modeRef.current !== 'play' || play.over) return;
+    const gameKind = gameModeRef.current;
+    if (gameKind === 'online') {
+      if (!onlineActiveRef.current) return;
+      sendOnlineMessage({ t: 'resign', color: play.humanColor });
+      finishOnlineResign(play.humanColor);
+      return;
+    }
+    if (gameKind === 'local') {
+      finishLocalResign(playBoard().turn());
+      return;
+    }
+    if (play.engineError) return;
     undoAnimatingRef.current = false;
     boardRef.current?.cancelAnimation();
     play.over = true;
@@ -1986,12 +2514,23 @@ export default function App() {
 
   function onUndo() {
     if (phaseRef.current !== 'game') return;
+    const gameKind = gameModeRef.current;
+    if (gameKind !== 'stockfish' && gameKind !== 'local') return;
     const play = playRef.current;
     if (modeRef.current !== 'play' || !play.records.length || undoAnimatingRef.current) return;
     if (play.timeForfeit) return;
+    if (gameKind === 'local') {
+      clearLocalRotateTimers();
+      boardRef.current?.cancelSpin?.();
+      autoRotateSpinRef.current = false;
+    }
     const board = playBoard();
     let remove: number;
-    if (board.turn() === play.humanColor) {
+    if (gameKind === 'local') {
+      // В hotseat откатываем ровно один полуход, чтобы вернуть ход
+      // текущей стороне, а не пару ходов «игрок + бот».
+      remove = 1;
+    } else if (board.turn() === play.humanColor) {
       remove = play.records.length >= 2 ? 2 : 1;
     } else {
       remove = 1;
@@ -2023,6 +2562,10 @@ export default function App() {
 
     const stages = buildUndoAnimationStages(undone);
     const targetBoard = playBoard();
+    if (gameKind === 'local') {
+      // После отката доска сразу смотрит на сторону, которой предстоит ходить.
+      orientationRef.current = targetBoard.turn() as Color;
+    }
     const last: [string, string] | null = play.records.length
       ? [play.records[play.records.length - 1].from, play.records[play.records.length - 1].to]
       : null;
@@ -2045,6 +2588,538 @@ export default function App() {
     }
   }
 
+  // ======================================================================
+  // Онлайн-комната (P2P), мини-чат, реакции, ничья и реванш
+  // ======================================================================
+  function failGuestJoin(message: string) {
+    clearOnlineTimers();
+    try {
+      onlineConnRef.current?.leave();
+    } catch {
+      /* ignore */
+    }
+    onlineConnRef.current = null;
+    onlinePeerIdRef.current = null;
+    onlineActiveRef.current = false;
+    setOnlineStatusBoth('error');
+    setOnlineErrorBoth(message);
+    rerender();
+  }
+
+  function copyOnlineCode() {
+    const code = onlineRoomCodeRef.current;
+    if (!code) return;
+    const markCopied = () => {
+      setOnlineCopied(true);
+      if (onlineCopiedTimerRef.current !== null) window.clearTimeout(onlineCopiedTimerRef.current);
+      onlineCopiedTimerRef.current = window.setTimeout(() => {
+        onlineCopiedTimerRef.current = null;
+        setOnlineCopied(false);
+      }, 1800);
+    };
+    const fallbackCopy = () => {
+      try {
+        const area = document.createElement('textarea');
+        area.value = code;
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand('copy');
+        document.body.removeChild(area);
+        markCopied();
+        showToast('Код комнаты скопирован', 'success');
+      } catch {
+        showToast('Не удалось скопировать код — выделите его вручную', 'warning');
+      }
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(code)
+        .then(() => {
+          markCopied();
+          showToast('Код комнаты скопирован', 'success');
+        })
+        .catch(fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
+    rerender();
+  }
+
+  function startOnlineMatch() {
+    const tc = getTimeControl(onlineConfigRef.current.timeControl);
+    const localColor = onlineLocalColorRef.current;
+    const review = reviewRef.current;
+    if (review.batchRunning) {
+      review.batchRunning = false;
+      review.batchId = 0;
+      api.cancelAnalysis().catch(() => {});
+    }
+    setModeBoth('play');
+    undoAnimatingRef.current = false;
+    clearLocalRotateTimers();
+    boardRef.current?.cancelSpin?.();
+    boardRef.current?.cancelAnimation();
+    const session = newPlaySession(localColor, 0);
+    session.timeControlId = tc.id;
+    session.timeInitialMs = tc.initialSec * 1000;
+    session.timeIncrementMs = tc.incrementSec * 1000;
+    session.whiteMs = session.timeInitialMs;
+    session.blackMs = session.timeInitialMs;
+    session.clockRunning = session.timeInitialMs > 0;
+    session.lastTickMs = performance.now();
+    playRef.current = session;
+    movesVersionRef.current += 1;
+    playChessRef.current = new Chess();
+    orientationRef.current = localColor;
+    boardRef.current?.clearUserMarks();
+    pendingFirstEngineMoveRef.current = false;
+    pendingBoardSyncRef.current = { animate: false };
+    resetOnlineNotices();
+    setChatOpenBoth(false);
+    setChatMessages([]);
+    unreadChatRef.current = 0;
+    setUnreadChat(0);
+    clearReactionTimers();
+    setBannerExit(null);
+    if (phaseRef.current === 'start') startIntro();
+    else refreshAll(true);
+    soundsRef.current?.play('game-start');
+    rerender();
+  }
+
+  function startOnlineRematch() {
+    clearLocalRotateTimers();
+    boardRef.current?.cancelSpin?.();
+    boardRef.current?.cancelAnimation();
+    const tc = getTimeControl(onlineConfigRef.current.timeControl);
+    const localColor = onlineLocalColorRef.current;
+    const session = newPlaySession(localColor, 0);
+    session.timeControlId = tc.id;
+    session.timeInitialMs = tc.initialSec * 1000;
+    session.timeIncrementMs = tc.incrementSec * 1000;
+    session.whiteMs = session.timeInitialMs;
+    session.blackMs = session.timeInitialMs;
+    session.clockRunning = session.timeInitialMs > 0;
+    session.lastTickMs = performance.now();
+    playRef.current = session;
+    movesVersionRef.current += 1;
+    playChessRef.current = new Chess();
+    setModeBoth('play');
+    undoAnimatingRef.current = false;
+    orientationRef.current = localColor;
+    boardRef.current?.clearUserMarks();
+    pendingFirstEngineMoveRef.current = false;
+    pendingBoardSyncRef.current = { animate: false };
+    resetOnlineNotices();
+    clearReactionTimers();
+    setBannerExit(null);
+    refreshAll(true);
+    soundsRef.current?.play('game-start');
+    rerender();
+  }
+
+  function handleOnlinePeerJoin(peerId: string) {
+    const role = onlineRoleRef.current;
+    if (!role) return;
+    if (onlineActiveRef.current || onlineStatusRef.current === 'connected') return;
+    if (onlinePeerIdRef.current && onlinePeerIdRef.current !== peerId) return;
+    if (onlinePeerIdRef.current === peerId && onlineStatusRef.current === 'connecting') return;
+    onlinePeerIdRef.current = peerId;
+    setOnlineStatusBoth('connecting');
+    if (role === 'host') {
+      if (onlineHandshakeTimerRef.current !== null) {
+        window.clearTimeout(onlineHandshakeTimerRef.current);
+        onlineHandshakeTimerRef.current = null;
+      }
+      sendOnlineMessage({
+        t: 'hello',
+        side: onlineConfigRef.current.hostColor,
+        timeControl: onlineConfigRef.current.timeControl,
+      });
+      onlineHandshakeTimerRef.current = window.setTimeout(() => {
+        onlineHandshakeTimerRef.current = null;
+        if (onlineRoleRef.current === 'host' && onlineStatusRef.current === 'connecting') {
+          onlinePeerIdRef.current = null;
+          setOnlineStatusBoth('waiting');
+          showToast('Не удалось завершить подключение. Ожидание друга…', 'warning');
+        }
+      }, ONLINE_HANDSHAKE_TIMEOUT_MS);
+    } else {
+      if (onlineJoinTimerRef.current !== null) {
+        window.clearTimeout(onlineJoinTimerRef.current);
+        onlineJoinTimerRef.current = null;
+      }
+      if (onlineHandshakeTimerRef.current !== null) {
+        window.clearTimeout(onlineHandshakeTimerRef.current);
+        onlineHandshakeTimerRef.current = null;
+      }
+      onlineHandshakeTimerRef.current = window.setTimeout(() => {
+        onlineHandshakeTimerRef.current = null;
+        if (onlineRoleRef.current === 'guest' && onlineStatusRef.current === 'connecting') {
+          failGuestJoin('Не удалось синхронизироваться с другом. Попробуйте подключиться ещё раз.');
+        }
+      }, ONLINE_HANDSHAKE_TIMEOUT_MS);
+    }
+  }
+
+  function handleOnlinePeerLeave(peerId: string) {
+    if (onlinePeerIdRef.current && onlinePeerIdRef.current !== peerId) return;
+    onlinePeerIdRef.current = null;
+    onlineActiveRef.current = false;
+    resetOnlineNotices();
+    const role = onlineRoleRef.current;
+    if (phaseRef.current === 'game') {
+      setOnlineStatusBoth('disconnected');
+      showToast('Соперник отключился', 'warning');
+    } else if (role === 'host') {
+      setOnlineStatusBoth('waiting');
+      showToast('Друг отключился. Ожидание подключения…', 'info');
+    } else if (role === 'guest') {
+      failGuestJoin('Соединение с комнатой потеряно. Попробуйте подключиться снова.');
+      return;
+    }
+    rerender();
+  }
+
+  function addReactionBurst(emoji: string, color: Color) {
+    const id = reactionIdRef.current + 1;
+    reactionIdRef.current = id;
+    setReactions((prev) => [...prev.slice(-11), { id, emoji, color }]);
+    const timer = window.setTimeout(() => {
+      reactionTimersRef.current.delete(id);
+      setReactions((prev) => prev.filter((item) => item.id !== id));
+    }, REACTION_LIFETIME_MS + 60);
+    reactionTimersRef.current.set(id, timer);
+  }
+
+  function sendChatMessage(text: string) {
+    if (gameModeRef.current !== 'online' || !onlineActiveRef.current || onlineStatusRef.current !== 'connected') {
+      return;
+    }
+    const trimmed = text.trim().slice(0, 240);
+    if (!trimmed) return;
+    const id = `me-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ts = Date.now();
+    setChatMessages((prev) => [...prev.slice(-99), { id, from: 'me', text: trimmed, ts }]);
+    sendOnlineMessage({ t: 'chat', id, text: trimmed, ts });
+  }
+
+  function sendReaction(emoji: string) {
+    if (!QUICK_REACTION_SET.has(emoji)) return;
+    if (gameModeRef.current !== 'online' || !onlineActiveRef.current || onlineStatusRef.current !== 'connected') {
+      return;
+    }
+    addReactionBurst(emoji, playRef.current.humanColor);
+    sendOnlineMessage({ t: 'reaction', id: `r-${Date.now()}-${Math.random()}`, emoji });
+  }
+
+  function handleOnlineMessage(message: OnlineMessage, peerId: string) {
+    const role = onlineRoleRef.current;
+    if (!message || typeof message !== 'object') return;
+    if (message.t === 'hello') {
+      if (role !== 'guest') return;
+      const hostColor: Color = message.side === 'b' ? 'b' : 'w';
+      onlineLocalColorRef.current = oppositeColor(hostColor);
+      onlineConfigRef.current = {
+        hostColor,
+        timeControl: normalizeTimeControlId(message.timeControl),
+      };
+      onlinePeerIdRef.current = peerId;
+      clearOnlineTimers();
+      sendOnlineMessage({ t: 'welcome' });
+      onlineActiveRef.current = true;
+      setOnlineStatusBoth('connected');
+      startOnlineMatch();
+      return;
+    }
+    if (message.t === 'welcome') {
+      if (role !== 'host') return;
+      onlineLocalColorRef.current = onlineConfigRef.current.hostColor;
+      onlinePeerIdRef.current = peerId;
+      clearOnlineTimers();
+      onlineActiveRef.current = true;
+      setOnlineStatusBoth('connected');
+      startOnlineMatch();
+      return;
+    }
+    if (!onlineActiveRef.current) return;
+    const play = playRef.current;
+    switch (message.t) {
+      case 'move':
+        if (typeof message.from !== 'string' || typeof message.to !== 'string') return;
+        applyOnlineRemoteMove(
+          {
+            from: message.from,
+            to: message.to,
+            ...(typeof message.promotion === 'string' ? { promotion: message.promotion } : {}),
+          },
+          Number(message.whiteMs),
+          Number(message.blackMs),
+        );
+        return;
+      case 'drawOffer':
+        if (play.over) return;
+        setIncomingDrawBoth(true);
+        playChatNotify();
+        return;
+      case 'drawAccept':
+        if (play.over) return;
+        setIncomingDrawBoth(false);
+        setDrawPendingBoth(false);
+        finishOnlineDraw();
+        return;
+      case 'drawDecline':
+        if (!drawPendingRef.current) return;
+        setDrawPendingBoth(false);
+        showToast('Соперник отклонил предложение ничьей', 'info');
+        return;
+      case 'resign':
+        if (play.over) return;
+        finishOnlineResign(message.color === 'b' ? 'b' : 'w');
+        return;
+      case 'flag':
+        if (play.over) return;
+        handleFlagFall(message.color === 'b' ? 'b' : 'w', true);
+        return;
+      case 'rematchOffer':
+        if (!play.over) return;
+        setIncomingRematchBoth(true);
+        playChatNotify();
+        return;
+      case 'rematchAccept':
+        if (!play.over) return;
+        setIncomingRematchBoth(false);
+        setRematchPendingBoth(false);
+        startOnlineRematch();
+        return;
+      case 'rematchDecline':
+        if (!rematchPendingRef.current) return;
+        setRematchPendingBoth(false);
+        showToast('Соперник отклонил реванш', 'info');
+        return;
+      case 'chat': {
+        if (typeof message.text !== 'string') return;
+        const text = message.text.trim().slice(0, 240);
+        if (!text) return;
+        const id =
+          typeof message.id === 'string' && message.id
+            ? message.id
+            : `them-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const ts = typeof message.ts === 'number' ? message.ts : Date.now();
+        setChatMessages((prev) => [...prev.slice(-99), { id, from: 'them', text, ts }]);
+        if (!chatOpenRef.current) {
+          const next = unreadChatRef.current + 1;
+          unreadChatRef.current = next;
+          setUnreadChat(next);
+          playChatNotify();
+        }
+        return;
+      }
+      case 'reaction': {
+        if (typeof message.emoji !== 'string' || !QUICK_REACTION_SET.has(message.emoji)) return;
+        addReactionBurst(message.emoji, oppositeColor(play.humanColor));
+        return;
+      }
+    }
+  }
+
+  function createOnlineRoom() {
+    if (gameModeRef.current !== 'online' || exitingStartRef.current) return;
+    leaveOnlineRoom(true);
+    const code = generateRoomCode();
+    const pref = onlineSideRef.current;
+    const hostColor: Color =
+      pref === 'white' ? 'w' : pref === 'black' ? 'b' : Math.random() < 0.5 ? 'w' : 'b';
+    onlineConfigRef.current = {
+      hostColor,
+      timeControl: normalizeTimeControlId(settingsRef.current.timeControl),
+    };
+    onlineLocalColorRef.current = hostColor;
+    setOnlineRoomCodeBoth(code);
+    setOnlineRoleBoth('host');
+    setOnlineErrorBoth('');
+    setOnlineStatusBoth('waiting');
+    setOnlineCopied(false);
+    try {
+      onlineConnRef.current = connectOnlineRoom(code, {
+        onPeerJoin: (id) => onlineHandlersRef.current.onPeerJoin?.(id),
+        onPeerLeave: (id) => onlineHandlersRef.current.onPeerLeave?.(id),
+        onMessage: (msg, id) => onlineHandlersRef.current.onMessage?.(msg, id),
+      });
+    } catch {
+      onlineConnRef.current = null;
+      setOnlineStatusBoth('error');
+      setOnlineErrorBoth('Не удалось подключиться к сети для создания комнаты.');
+    }
+    rerender();
+  }
+
+  function joinOnlineRoom() {
+    if (gameModeRef.current !== 'online' || exitingStartRef.current) return;
+    const code = normalizeRoomCode(joinCodeRef.current);
+    if (!code) {
+      setOnlineErrorBoth('Введите код комнаты в формате GAMBIT-4821.');
+      setOnlineStatusBoth('error');
+      rerender();
+      return;
+    }
+    leaveOnlineRoom(true);
+    setOnlineRoomCodeBoth(code);
+    setOnlineRoleBoth('guest');
+    setOnlineErrorBoth('');
+    setOnlineStatusBoth('joining');
+    try {
+      onlineConnRef.current = connectOnlineRoom(code, {
+        onPeerJoin: (id) => onlineHandlersRef.current.onPeerJoin?.(id),
+        onPeerLeave: (id) => onlineHandlersRef.current.onPeerLeave?.(id),
+        onMessage: (msg, id) => onlineHandlersRef.current.onMessage?.(msg, id),
+      });
+    } catch {
+      onlineConnRef.current = null;
+      setOnlineStatusBoth('error');
+      setOnlineErrorBoth('Не удалось подключиться к сети. Проверьте интернет и попробуйте снова.');
+      rerender();
+      return;
+    }
+    onlineJoinTimerRef.current = window.setTimeout(() => {
+      onlineJoinTimerRef.current = null;
+      if (onlineRoleRef.current === 'guest' && (onlineStatusRef.current === 'joining' || onlineStatusRef.current === 'connecting')) {
+        failGuestJoin('Комната не найдена или код неверный. Проверьте код и попробуйте снова.');
+      }
+    }, ONLINE_JOIN_TIMEOUT_MS);
+    rerender();
+  }
+
+  function closeOnlineRoom() {
+    if (exitingStartRef.current) return;
+    leaveOnlineRoom(true);
+    if (phaseRef.current === 'game' && gameModeRef.current === 'online') {
+      returnToStartScreen();
+    } else {
+      rerender();
+    }
+  }
+
+  function offerOnlineDraw() {
+    const play = playRef.current;
+    if (
+      gameModeRef.current !== 'online' ||
+      !onlineActiveRef.current ||
+      onlineStatusRef.current !== 'connected' ||
+      play.over ||
+      drawPendingRef.current
+    ) {
+      return;
+    }
+    setDrawPendingBoth(true);
+    sendOnlineMessage({ t: 'drawOffer' });
+    showToast('Предложение ничьей отправлено', 'info');
+  }
+
+  function acceptOnlineDraw() {
+    if (!incomingDrawRef.current) return;
+    setIncomingDrawBoth(false);
+    setDrawPendingBoth(false);
+    sendOnlineMessage({ t: 'drawAccept' });
+    finishOnlineDraw();
+  }
+
+  function declineOnlineDraw() {
+    if (!incomingDrawRef.current) return;
+    setIncomingDrawBoth(false);
+    sendOnlineMessage({ t: 'drawDecline' });
+  }
+
+  function offerOnlineRematch() {
+    if (
+      gameModeRef.current !== 'online' ||
+      !onlineActiveRef.current ||
+      onlineStatusRef.current !== 'connected' ||
+      !playRef.current.over ||
+      rematchPendingRef.current
+    ) {
+      return;
+    }
+    setRematchPendingBoth(true);
+    sendOnlineMessage({ t: 'rematchOffer' });
+    showToast('Предложение реванша отправлено', 'info');
+  }
+
+  function acceptOnlineRematch() {
+    if (!incomingRematchRef.current) return;
+    setIncomingRematchBoth(false);
+    setRematchPendingBoth(false);
+    sendOnlineMessage({ t: 'rematchAccept' });
+    startOnlineRematch();
+  }
+
+  function declineOnlineRematch() {
+    if (!incomingRematchRef.current) return;
+    setIncomingRematchBoth(false);
+    sendOnlineMessage({ t: 'rematchDecline' });
+  }
+
+  function toggleChat() {
+    setChatOpenBoth(!chatOpenRef.current);
+  }
+
+  function applyGameModeSwitch(next: GameMode) {
+    const wasGame = phaseRef.current === 'game';
+    const prevMode = gameModeRef.current;
+    clearLocalRotateTimers();
+    boardRef.current?.cancelSpin?.();
+    if (
+      prevMode === 'online' ||
+      next === 'online' ||
+      onlineStatusRef.current !== 'idle' ||
+      onlineRoleRef.current !== null
+    ) {
+      leaveOnlineRoom(true);
+    }
+    setGameModeBoth(next);
+    setOnlineErrorBoth('');
+    if (onlineStatusRef.current === 'error') setOnlineStatusBoth('idle');
+    if (wasGame) {
+      returnToStartScreen();
+    } else {
+      rerender();
+    }
+  }
+
+  function changeGameMode(next: GameMode) {
+    if (next === gameModeRef.current || exitingStartRef.current) return;
+    const wasGame = phaseRef.current === 'game';
+    if (wasGame && modeRef.current === 'play' && !playRef.current.over) {
+      setPendingModeSwitch(next);
+      return;
+    }
+    applyGameModeSwitch(next);
+  }
+
+  function confirmModeSwitch() {
+    const next = pendingModeSwitch;
+    setPendingModeSwitch(null);
+    if (next) applyGameModeSwitch(next);
+  }
+
+  function cancelModeSwitch() {
+    setPendingModeSwitch(null);
+  }
+
+  function changeLocalAutoRotate(value: boolean) {
+    localAutoRotateRef.current = value;
+    setLocalAutoRotateState(value);
+    rerender();
+  }
+
+  function onOnlineSideChanged(side: SideValue) {
+    onlineSideRef.current = side;
+    setOnlineSideState(side);
+    rerender();
+  }
+
   function onEloChanged(value: number) {
     settingsRef.current.elo = Math.trunc(value);
     playRef.current.elo = Math.trunc(value);
@@ -2055,7 +3130,7 @@ export default function App() {
   function onSideChanged(side: SideValue) {
     settingsRef.current.humanColor = side;
     scheduleSave();
-    if (modeRef.current === 'play' && phaseRef.current === 'game') {
+    if (gameModeRef.current === 'stockfish' && modeRef.current === 'play' && phaseRef.current === 'game') {
       newPlayGame();
     } else {
       rerender();
@@ -2065,7 +3140,12 @@ export default function App() {
   function onTimeControlChanged(id: string) {
     settingsRef.current.timeControl = normalizeTimeControlId(id);
     scheduleSave();
-    if (modeRef.current === 'play' && phaseRef.current === 'game') {
+    const gameKind = gameModeRef.current;
+    if (
+      modeRef.current === 'play' &&
+      phaseRef.current === 'game' &&
+      (gameKind === 'stockfish' || gameKind === 'local')
+    ) {
       newPlayGame();
     } else {
       rerender();
@@ -2073,6 +3153,7 @@ export default function App() {
   }
 
   function flipBoard() {
+    if (autoRotateSpinRef.current) return;
     orientationRef.current = orientationRef.current === 'w' ? 'b' : 'w';
     refreshPositionView(true);
   }
@@ -2203,7 +3284,7 @@ export default function App() {
   // Правая панель (режим фокуса)
   // ======================================================================
   function toggleSidebar() {
-    if (phaseRef.current !== 'game') return;
+    if (phaseRef.current !== 'game' && modeRef.current === 'play') return;
     setSidebarVisibleTo(!sidebarVisibleRef.current);
   }
 
@@ -2225,9 +3306,7 @@ export default function App() {
       return;
     }
     const prevMode = modeRef.current;
-    if (phaseRef.current === 'start') {
-      dismissStartScreen();
-    } else if (introRef.current) {
+    if (phaseRef.current !== 'start' && introRef.current) {
       cancelIntro();
     }
     if (prevMode === 'review') {
@@ -2248,6 +3327,10 @@ export default function App() {
       clearTrainingSoundTimer();
       clearLearnAutoTimer();
     }
+    if (prevMode === 'play') {
+      clearLocalRotateTimers();
+      boardRef.current?.cancelSpin?.();
+    }
     undoAnimatingRef.current = false;
     boardRef.current?.cancelAnimation();
 
@@ -2258,6 +3341,12 @@ export default function App() {
 
     setModeBoth(mode);
     boardRef.current?.clearUserMarks();
+    // Стартовый экран ещё не был запущен в партию: при возврате на вкладку
+    // «Игра со Stockfish» показываем его снова, не открывая пустую доску.
+    if (phaseRef.current === 'start' && mode === 'play') {
+      rerender();
+      return;
+    }
     if (mode === 'puzzles') {
       ensurePuzzleSession();
       if (puzzleRef.current) orientationRef.current = puzzleRef.current.playerColor;
@@ -2462,19 +3551,36 @@ export default function App() {
     }
     const human = play.humanColor;
     const elo = play.elo;
+    const gameKind = gameModeRef.current;
     const engineName = `Stockfish (${elo} ELO)`;
-    const white = human === 'w' ? 'Вы' : engineName;
-    const black = human === 'b' ? 'Вы' : engineName;
+    let eventName = 'Матч со Stockfish';
+    let white: string;
+    let black: string;
+    if (gameKind === 'online') {
+      eventName = 'Онлайн-партия P2P';
+      const localIsWhite = human === 'w';
+      white = localIsWhite ? 'Вы' : 'Соперник';
+      black = localIsWhite ? 'Соперник' : 'Вы';
+    } else if (gameKind === 'local') {
+      eventName = 'Партия вдвоём за одним ПК';
+      white = 'Белые';
+      black = 'Чёрные';
+    } else {
+      white = human === 'w' ? 'Вы' : engineName;
+      black = human === 'b' ? 'Вы' : engineName;
+    }
     const result = play.result || '*';
     reviewRef.current = {
       ...newReviewSession(),
       records: [...play.records],
-      headers: { Event: 'Матч со Stockfish', White: white, Black: black, Result: result },
+      headers: { Event: eventName, White: white, Black: black, Result: result },
       result,
       startFen: START_FEN,
       index: play.records.length,
       loaded: true,
     };
+    clearLocalRotateTimers();
+    boardRef.current?.cancelSpin?.();
     setModeBoth('review');
     boardRef.current?.clearUserMarks();
     reviewFilterRef.current = null;
@@ -2731,20 +3837,31 @@ export default function App() {
     };
   }
 
-  function computePlayerBars(): { top: BarInfo; bottom: BarInfo } {
+  function computePlayerBars(): { top: BarInfo; bottom: BarInfo; byColor: Record<Color, BarInfo> } {
     const board = displayBoard();
     const info = {} as Record<Color, BarInfo>;
     if (modeRef.current === 'play') {
       const play = playRef.current;
+      const gameKind = gameModeRef.current;
+      const isLocal = gameKind === 'local';
+      const isOnline = gameKind === 'online';
       const diff = materialDiff(board);
       const tc = getTimeControl(play.timeControlId);
       const hasTimer = play.timeInitialMs > 0;
+      const roomCode = onlineRoomCodeRef.current;
+      const onlineConnected = onlineStatusRef.current === 'connected';
       const colors: Color[] = ['w', 'b'];
       for (const color of colors) {
         const isHuman = color === play.humanColor;
         let name: string;
         let sub: string;
-        if (isHuman) {
+        if (isLocal) {
+          name = color === 'w' ? 'Белые' : 'Чёрные';
+          sub = 'Вдвоём за одним ПК';
+        } else if (isOnline) {
+          name = isHuman ? 'Вы' : 'Соперник';
+          sub = `${colorTitleCap(color)} · Комната ${roomCode || 'P2P'}`;
+        } else if (isHuman) {
           name = 'Вы';
           sub = colorTitleCap(color);
         } else {
@@ -2755,13 +3872,22 @@ export default function App() {
         let kind: StatusKind = 'muted';
         if (play.over) {
           /* без статуса */
-        } else if (play.engineError) {
+        } else if (isOnline && !onlineConnected) {
+          status = 'Нет связи';
+          kind = 'red';
+        } else if (!isLocal && !isOnline && play.engineError) {
           if (!isHuman) {
             status = 'Нет связи';
             kind = 'red';
           }
         } else if (board.turn() === color) {
-          if (isHuman) {
+          if (isLocal) {
+            status = 'Ходит';
+            kind = 'blue';
+          } else if (isOnline) {
+            status = isHuman ? 'Ваш ход' : 'Ход соперника';
+            kind = isHuman ? 'accent' : 'muted';
+          } else if (isHuman) {
             status = 'Ваш ход';
             kind = 'accent';
           } else if (play.thinking) {
@@ -2787,7 +3913,8 @@ export default function App() {
           clockActive:
             hasTimer &&
             !play.over &&
-            !play.engineError &&
+            !(gameKind === 'stockfish' && play.engineError) &&
+            (!isOnline || onlineConnected) &&
             board.turn() === color &&
             phaseRef.current === 'game',
           clockTitle: hasTimer
@@ -2892,13 +4019,14 @@ export default function App() {
     }
     const bottomColor = orientationRef.current;
     const topColor: Color = bottomColor === 'w' ? 'b' : 'w';
-    return { top: info[topColor], bottom: info[bottomColor] };
+    return { top: info[topColor], bottom: info[bottomColor], byColor: info };
   }
 
   function computeBanner(): BannerState | null {
     if (modeRef.current !== 'play') return null;
     const play = playRef.current;
-    if (play.engineError && !play.over) {
+    const gameKind = gameModeRef.current;
+    if (gameKind === 'stockfish' && play.engineError && !play.over) {
       const errorActions: BannerAction[] = [];
       if (play.records.length) {
         errorActions.push({
@@ -2924,20 +4052,31 @@ export default function App() {
       else if ((play.resultTitle || '').includes('Мат')) {
         iconKey = play.result === '1-0' ? 'checkmate_white' : 'checkmate_black';
       }
+      const actions: BannerAction[] = [
+        {
+          key: 'review',
+          text: 'Разобрать партию',
+          variant: 'secondary',
+          disabled: !play.records.length,
+        },
+      ];
+      if (gameKind === 'online') {
+        actions.push({
+          key: 'rematch',
+          text: rematchPendingRef.current ? 'Ожидание реванша…' : 'Реванш',
+          variant: 'primary',
+          disabled: rematchPendingRef.current || onlineStatusRef.current !== 'connected',
+        });
+        actions.push({ key: 'newGame', text: 'В меню', variant: 'secondary' });
+      } else {
+        actions.push({ key: 'rematch', text: 'Реванш', variant: 'primary' });
+        actions.push({ key: 'newGame', text: 'Новая партия', variant: 'secondary' });
+      }
       return {
         title: play.resultTitle || 'Партия завершена',
         subtitle: play.resultSubtitle || '',
         kind: play.resultKind,
-        actions: [
-          {
-            key: 'review',
-            text: 'Разобрать партию',
-            variant: 'secondary',
-            disabled: !play.records.length,
-          },
-          { key: 'rematch', text: 'Реванш', variant: 'primary' },
-          { key: 'newGame', text: 'Новая партия', variant: 'secondary' },
-        ],
+        actions,
         iconKey,
       };
     }
@@ -2951,10 +4090,15 @@ export default function App() {
     } else if (key === 'review') {
       convertPlayToReview();
     } else if (key === 'rematch') {
+      if (gameModeRef.current === 'online') {
+        offerOnlineRematch();
+        return;
+      }
       const leaving = computeBanner();
       if (leaving) setBannerExit(leaving);
       newPlayGame({ rematch: true });
     } else if (key === 'newGame') {
+      if (gameModeRef.current === 'online') leaveOnlineRoom(true);
       returnToStartScreen();
     }
   }
@@ -2967,6 +4111,11 @@ export default function App() {
   // Эффекты: инициализация, события движка, клавиатура, интро-анимация
   // ======================================================================
   tickClockRef.current = tickClock;
+  onlineHandlersRef.current = {
+    onPeerJoin: handleOnlinePeerJoin,
+    onPeerLeave: handleOnlinePeerLeave,
+    onMessage: handleOnlineMessage,
+  };
   handlersRef.current = {
     onAnalysisEngineReady: handleAnalysisEngineReady as (...args: never[]) => void,
     onAnalysisEngineFailed: handleAnalysisEngineFailed as (...args: never[]) => void,
@@ -3068,6 +4217,34 @@ export default function App() {
         window.clearTimeout(learnAutoTimerRef.current);
         learnAutoTimerRef.current = null;
       }
+      if (autoRotateTimerRef.current !== null) {
+        window.clearTimeout(autoRotateTimerRef.current);
+        autoRotateTimerRef.current = null;
+      }
+      if (autoRotateDoneTimerRef.current !== null) {
+        window.clearTimeout(autoRotateDoneTimerRef.current);
+        autoRotateDoneTimerRef.current = null;
+      }
+      if (onlineJoinTimerRef.current !== null) {
+        window.clearTimeout(onlineJoinTimerRef.current);
+        onlineJoinTimerRef.current = null;
+      }
+      if (onlineHandshakeTimerRef.current !== null) {
+        window.clearTimeout(onlineHandshakeTimerRef.current);
+        onlineHandshakeTimerRef.current = null;
+      }
+      if (onlineCopiedTimerRef.current !== null) {
+        window.clearTimeout(onlineCopiedTimerRef.current);
+        onlineCopiedTimerRef.current = null;
+      }
+      for (const timer of reactionTimersRef.current.values()) window.clearTimeout(timer);
+      reactionTimersRef.current.clear();
+      try {
+        onlineConnRef.current?.leave();
+      } catch {
+        /* ignore */
+      }
+      onlineConnRef.current = null;
       const s = settingsRef.current;
       api.saveSettings(s).catch(() => {});
       api.shutdownEngines().catch(() => {});
@@ -3140,7 +4317,11 @@ export default function App() {
   // Синхронизация доски после монтирования (выход из стартового экрана / интро).
   useLayoutEffect(() => {
     if (!ready) return;
-    if (pendingBoardSyncRef.current && boardRef.current && phaseRef.current !== 'start') {
+    if (
+      pendingBoardSyncRef.current &&
+      boardRef.current &&
+      (phaseRef.current !== 'start' || modeRef.current !== 'play')
+    ) {
       const { animate, setupAnimation } = pendingBoardSyncRef.current;
       pendingBoardSyncRef.current = null;
       applyBoardRefresh(animate, !!setupAnimation);
@@ -3375,11 +4556,32 @@ export default function App() {
 
   // Карточка матча (стартовый экран / интро-оверлей / сайдбар).
   const playCardCommon = {
+    gameMode,
+    onGameModeChange: changeGameMode,
     elo: s.elo,
-    side: settingsSide,
+    side: gameMode === 'online' ? onlineSide : settingsSide,
     timeControl: normalizeTimeControlId(s.timeControl),
+    localAutoRotate,
+    onLocalAutoRotateChange: changeLocalAutoRotate,
+    online: {
+      roomCode: onlineRoomCode,
+      codeInput: joinCode,
+      status: onlineStatus,
+      error: onlineError,
+      copied: onlineCopied,
+      inGame: phase === 'game' && mode === 'play' && onlineActiveRef.current && gameMode === 'online',
+      playOver: play.over,
+      drawPending,
+      rematchPending,
+      onCodeInputChange: (value: string) => setJoinCodeBoth(value),
+      onCreateRoom: createOnlineRoom,
+      onJoinRoom: joinOnlineRoom,
+      onCopyCode: copyOnlineCode,
+      onCloseRoom: closeOnlineRoom,
+      onOfferDraw: offerOnlineDraw,
+    },
     onEloChange: onEloChanged,
-    onSideChange: onSideChanged,
+    onSideChange: gameMode === 'online' ? onOnlineSideChanged : onSideChanged,
     onTimeControlChange: onTimeControlChanged,
     onNewGame: newPlayGame,
     onUndo: onUndo,
@@ -3391,12 +4593,19 @@ export default function App() {
     ...playCardCommon,
     showActions: true,
     undoEnabled:
+      (gameMode === 'stockfish' || gameMode === 'local') &&
       mode === 'play' &&
       !!play.records.length &&
       !undoAnimatingRef.current &&
       !play.timeForfeit,
     secondaryMode: play.over ? ('review' as const) : ('resign' as const),
-    secondaryEnabled: play.over ? !!play.records.length : !play.engineError,
+    secondaryEnabled: play.over
+      ? !!play.records.length
+      : gameMode === 'online'
+        ? onlineStatus === 'connected'
+        : gameMode === 'local'
+          ? true
+          : !play.engineError,
   };
 
   const playCardIntroProps = {
@@ -3413,7 +4622,24 @@ export default function App() {
     undoEnabled: false,
     secondaryMode: 'resign' as const,
     secondaryEnabled: false,
+    animateHeight: true,
   };
+
+  const renderReactionBursts = (color: Color) =>
+    reactions
+      .filter((item) => item.color === color)
+      .map((item) => (
+        <span
+          key={item.id}
+          className="player-reaction"
+          aria-hidden="true"
+          style={{
+            left: boardGeom.size > 0 ? boardGeom.left + boardGeom.size - 54 : undefined,
+          }}
+        >
+          {item.emoji}
+        </span>
+      ));
 
   const movesRecords = mode === 'play' ? play.records : review.records;
   const movesCurrent =
@@ -3427,6 +4653,9 @@ export default function App() {
         : 'Ходов пока нет.';
   const movesFilter = mode === 'review' && review.loaded ? reviewFilterRef.current : null;
   const movesRev = movesVersionRef.current;
+  const movesMarksVisible =
+    showHints || (mode === 'play' && (gameMode === 'local' || gameMode === 'online'));
+  const startScreenVisible = phase === 'start' && mode === 'play';
 
   const navLoaded = review.loaded;
   const navIdx = navLoaded ? review.index : 0;
@@ -3449,38 +4678,51 @@ export default function App() {
       <div className="app-content">
         <Header
           mode={mode}
+          gameMode={gameMode}
           onModeChange={setMode}
           engineText={pill.text}
           engineColor={pill.color}
           engineTip={pill.tip}
           sidebarVisible={sidebarVisible}
-          showSidebarButton={phase !== 'start' && startExitNonce === null}
+          showSidebarButton={!startScreenVisible && startExitNonce === null}
           onFlip={flipBoard}
           onToggleSidebar={toggleSidebar}
           onOpenSettings={openSettings}
         />
 
-        {phase !== 'start' && (
+        {!startScreenVisible && (
           <div className={`app-body${startExitNonce !== null ? ' start-exit' : ''}`}>
             <div className="left-col" ref={leftPanelRef}>
               <div className="player-slot">
-                {boardGeom.size > 0 && (
-                  <PlayerBar
-                    color={bars.top.color}
-                    name={bars.top.name}
-                    subtitle={bars.top.subtitle}
-                    status={bars.top.status}
-                    statusKind={bars.top.statusKind}
-                    material={bars.top.material}
-                    clockMs={bars.top.clockMs}
-                    clockActive={bars.top.clockActive}
-                    clockTitle={bars.top.clockTitle}
-                    style={{
-                      left: boardGeom.left,
-                      width: boardGeom.size,
-                    }}
-                  />
-                )}
+                {boardGeom.size > 0 &&
+                  (['w', 'b'] as Color[]).map((color) => {
+                    const bar = bars.byColor[color];
+                    const active = bars.top.color === color;
+                    return (
+                      <div
+                        key={color}
+                        className={`player-bar-layer player-bar-layer-top${active ? ' active' : ''}`}
+                        aria-hidden={!active}
+                      >
+                        <PlayerBar
+                          color={bar.color}
+                          name={bar.name}
+                          subtitle={bar.subtitle}
+                          status={bar.status}
+                          statusKind={bar.statusKind}
+                          material={bar.material}
+                          clockMs={bar.clockMs}
+                          clockActive={bar.clockActive}
+                          clockTitle={bar.clockTitle}
+                          style={{
+                            left: boardGeom.left,
+                            width: boardGeom.size,
+                          }}
+                        />
+                      </div>
+                    );
+                  })}
+                {renderReactionBursts(bars.top.color)}
               </div>
 
               <BoardArea
@@ -3499,23 +4741,35 @@ export default function App() {
               />
 
               <div className="player-slot">
-                {boardGeom.size > 0 && (
-                  <PlayerBar
-                    color={bars.bottom.color}
-                    name={bars.bottom.name}
-                    subtitle={bars.bottom.subtitle}
-                    status={bars.bottom.status}
-                    statusKind={bars.bottom.statusKind}
-                    material={bars.bottom.material}
-                    clockMs={bars.bottom.clockMs}
-                    clockActive={bars.bottom.clockActive}
-                    clockTitle={bars.bottom.clockTitle}
-                    style={{
-                      left: boardGeom.left,
-                      width: boardGeom.size,
-                    }}
-                  />
-                )}
+                {boardGeom.size > 0 &&
+                  (['w', 'b'] as Color[]).map((color) => {
+                    const bar = bars.byColor[color];
+                    const active = bars.bottom.color === color;
+                    return (
+                      <div
+                        key={color}
+                        className={`player-bar-layer player-bar-layer-bottom${active ? ' active' : ''}`}
+                        aria-hidden={!active}
+                      >
+                        <PlayerBar
+                          color={bar.color}
+                          name={bar.name}
+                          subtitle={bar.subtitle}
+                          status={bar.status}
+                          statusKind={bar.statusKind}
+                          material={bar.material}
+                          clockMs={bar.clockMs}
+                          clockActive={bar.clockActive}
+                          clockTitle={bar.clockTitle}
+                          style={{
+                            left: boardGeom.left,
+                            width: boardGeom.size,
+                          }}
+                        />
+                      </div>
+                    );
+                  })}
+                {renderReactionBursts(bars.bottom.color)}
               </div>
 
               {mode === 'review' && (
@@ -3578,6 +4832,66 @@ export default function App() {
                         <PlayControlCard {...playCardSidebarProps} />
                       </div>
                     )}
+                    {mode === 'play' &&
+                      gameMode === 'online' &&
+                      (onlineStatus === 'connected' || onlineStatus === 'disconnected') && (
+                        <>
+                          {(incomingDraw || incomingRematch) && (
+                            <div
+                              className="card online-notice-card"
+                              key={incomingDraw ? 'draw-offer' : 'rematch-offer'}
+                            >
+                              <div className="online-notice-title">
+                                {incomingDraw ? 'Соперник предлагает ничью' : 'Соперник предлагает реванш'}
+                              </div>
+                              <div className="online-notice-sub">
+                                {incomingDraw
+                                  ? 'Согласиться на ничью или отклонить предложение?'
+                                  : 'Сыграть ещё одну партию в этой же комнате?'}
+                              </div>
+                              <div className="online-notice-actions">
+                                {incomingDraw ? (
+                                  <>
+                                    <button type="button" className="btn-primary" onClick={acceptOnlineDraw}>
+                                      Принять
+                                    </button>
+                                    <button type="button" className="btn-secondary" onClick={declineOnlineDraw}>
+                                      Отклонить
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button type="button" className="btn-primary" onClick={acceptOnlineRematch}>
+                                      Принять
+                                    </button>
+                                    <button type="button" className="btn-secondary" onClick={declineOnlineRematch}>
+                                      Отклонить
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                          {!incomingDraw && !incomingRematch && (drawPending || rematchPending) && (
+                            <div className="card online-notice-card subtle">
+                              <div className="online-notice-title">
+                                {drawPending
+                                  ? 'Предложение ничьей отправлено'
+                                  : 'Ожидание согласия на реванш…'}
+                              </div>
+                            </div>
+                          )}
+                          <OnlineChat
+                            open={chatOpen}
+                            unread={unreadChat}
+                            messages={chatMessages}
+                            disabled={onlineStatus !== 'connected'}
+                            onToggle={toggleChat}
+                            onSendMessage={sendChatMessage}
+                            onSendReaction={sendReaction}
+                          />
+                        </>
+                      )}
                     {mode === 'review' && (
                       <ReviewControlCard
                         review={review}
@@ -3640,7 +4954,7 @@ export default function App() {
                           currentIndex={movesCurrent}
                           interactive={movesInteractive}
                           emptyText={movesEmpty}
-                          marksVisible={showHints}
+                          marksVisible={movesMarksVisible}
                           filter={movesFilter}
                           onSelectPly={onMovesSelectPly}
                         />
@@ -3654,7 +4968,7 @@ export default function App() {
         )}
       </div>
 
-      {phase === 'start' && (
+      {startScreenVisible && (
         <div className="start-overlay">
           <div className="start-card-wrap" ref={startCardRef}>
             <PlayControlCard {...playCardStartProps} />
@@ -3711,6 +5025,41 @@ export default function App() {
             applyParsedGame(parsed, raw);
           }}
         />
+      )}
+
+      {pendingModeSwitch && (
+        <div
+          className="confirm-backdrop backdrop-blur-md"
+          role="presentation"
+          onClick={cancelModeSwitch}
+        >
+          <div
+            className="confirm-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirm-mode-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="confirm-title" id="confirm-mode-title">
+              Прервать текущую партию?
+            </div>
+            <div className="confirm-text">
+              Партия ещё не завершена. Прервать её и переключить режим игры?
+            </div>
+            <div className="confirm-actions">
+              <button type="button" className="btn-secondary" onClick={cancelModeSwitch}>
+                Отмена
+              </button>
+              <button
+                type="button"
+                className="btn-danger confirm-confirm-btn"
+                onClick={confirmModeSwitch}
+              >
+                Прервать и переключить
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       <Toast toast={toast} onDone={dismissToast} />

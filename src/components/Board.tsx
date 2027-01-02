@@ -65,6 +65,9 @@ export interface BoardHandle {
   setTheme: (id: string) => void;
   setPieceStyle: (id: string) => void;
   setPositionStatus: (status: PositionStatus | null) => void;
+  /** Плавно поворачивает доску на 180° вокруг центра; фигуры и координаты остаются вертикальными. */
+  spinTo: (orientation: Color, durationMs?: number, onDone?: () => void) => void;
+  cancelSpin: () => void;
 }
 
 interface Props {
@@ -418,13 +421,17 @@ function buildSetupAnimation(
   return { slides, fades };
 }
 
-function squareRect(S: BState, sq: string): Rect {
-  const s = S.size / 8;
+function squareRectFor(size: number, orientation: Color, sq: string): Rect {
+  const s = size / 8;
   const file = sqFile(sq);
   const rank = sqRank(sq);
-  const col = S.orientation === 'w' ? file : 7 - file;
-  const row = S.orientation === 'w' ? 7 - rank : rank;
+  const col = orientation === 'w' ? file : 7 - file;
+  const row = orientation === 'w' ? 7 - rank : rank;
   return { x: col * s, y: row * s, w: s, h: s };
+}
+
+function squareRect(S: BState, sq: string): Rect {
+  return squareRectFor(S.size, S.orientation, sq);
 }
 
 function squareCenter(S: BState, sq: string): Pt {
@@ -666,6 +673,8 @@ interface Controller {
 function createController(
   canvas: HTMLCanvasElement,
   wrap: HTMLDivElement,
+  rotor: HTMLDivElement,
+  spinCanvas: HTMLCanvasElement,
   animLayer: HTMLDivElement,
   dragLayer: HTMLDivElement,
   callbacksRef: RefObject<{
@@ -711,6 +720,19 @@ function createController(
   let destroyed = false;
   let fadingArrows: FadingArrow[] = [];
   let arrowFadeRaf = 0;
+  let spinOverlayDirty = false;
+  let spinState: {
+    active: boolean;
+    from: Color;
+    to: Color;
+    start: number;
+    duration: number;
+    angle: number;
+    progress: number;
+    raf: number;
+    wasInteractive: boolean;
+    onDone?: () => void;
+  } | null = null;
 
   // Кэш статических слоёв доски (клетки/текстура и координаты) и спрайтов теней.
   let staticLayer: HTMLCanvasElement | null = null;
@@ -965,7 +987,7 @@ function createController(
     if (changed) requestDraw();
   };
 
-  const inputLocked = () => S.anim.lockInput;
+  const inputLocked = () => S.anim.lockInput || !!spinState?.active;
 
   // ---- Тактильное перетаскивание (DOM-слой поверх canvas) ----------------
   // Фигура в руке рендерится отдельным canvas-узлом и двигается только через
@@ -1171,8 +1193,10 @@ function createController(
     if (!sq) return false;
     const piece = fenPieces(S.fen)[sq];
     if (!piece) return false;
-    const white = piece === piece.toUpperCase();
-    return (S.board.turn() === 'w') === white;
+    // В локальном режиме активная сторона определяется только chess.turn():
+    // белые ходят, когда turn() === 'w', чёрные — когда turn() === 'b'.
+    const pieceColor: Color = piece === piece.toUpperCase() ? 'w' : 'b';
+    return pieceColor === S.board.turn();
   };
 
   // Проверка открытого окна превращения пешки (замыкание компонента).
@@ -1529,7 +1553,10 @@ function createController(
       for (let file = 0; file < 8; file++) {
         for (let rank = 0; rank < 8; rank++) {
           const sq = `${FILES[file]}${rank + 1}`;
-          const rect = squareRect(S, sq);
+          // Базовый слой всегда строится в белой ориентации; для чёрной он
+          // поворачивается на 180° при отрисовке — так текстура не «прыгает»
+          // после плавного автоповорота доски.
+          const rect = squareRectFor(side, 'w', sq);
           const light = isLightSquare(sq);
           lctx.fillStyle = light ? theme.light : theme.dark;
           lctx.fillRect(rect.x, rect.y, rect.w + 0.5, rect.h + 0.5);
@@ -1606,8 +1633,7 @@ function createController(
           lctx.fillText(FILES[file], r.x + r.w - margin, r.y + r.h - margin * 0.5);
         }
         const squareCol = S.orientation === 'w' ? file : 7 - file;
-        const leftCol = S.orientation === 'w' ? 0 : 7;
-        if (squareCol === leftCol) {
+        if (squareCol === 0) {
           lctx.textAlign = 'left';
           lctx.textBaseline = 'top';
           lctx.fillText(String(rank + 1), r.x + margin, r.y + margin * 0.4);
@@ -1868,11 +1894,22 @@ function createController(
 
     // 1. Клетки (статический слой кэшируется в offscreen-canvas).
     const theme = get_board_theme(S.themeId);
-    const layerKey = `${theme.id}|${S.orientation}|${side}|${px}`;
+    const layerKey = `${theme.id}|${side}|${px}`;
+    const drawStatic = (layer: HTMLCanvasElement) => {
+      if (S.orientation === 'w') {
+        ctx.drawImage(layer, 0, 0, px, px, 0, 0, side, side);
+      } else {
+        ctx.save();
+        ctx.translate(side, side);
+        ctx.rotate(Math.PI);
+        ctx.drawImage(layer, 0, 0, px, px, 0, 0, side, side);
+        ctx.restore();
+      }
+    };
     if (!staticLayer || staticLayerKey !== layerKey) {
       const built = buildStaticLayer(side, px);
       if (built) {
-        ctx.drawImage(built.layer, 0, 0, px, px, 0, 0, side, side);
+        drawStatic(built.layer);
         if (built.cacheable) {
           staticLayer = built.layer;
           staticLayerKey = layerKey;
@@ -1882,7 +1919,7 @@ function createController(
         }
       }
     } else {
-      ctx.drawImage(staticLayer, 0, 0, px, px, 0, 0, side, side);
+      drawStatic(staticLayer);
     }
 
     const lightBase = luminance(theme.light);
@@ -1977,67 +2014,73 @@ function createController(
 
     // 6. Фигуры.
     const piecesMap = fenPieces(S.fen);
+    const spinActive = !!spinState?.active;
     const dragSquare = drag ? drag.hideSquare : S.dragActive ? S.pressed : null;
-    const dragSource = drag ? drag.source : null;
-    const animTargets = new Set<string>([
-      ...S.anim.parts.map((p) => p.to),
-      ...S.anim.setupSlides.map((p) => p.to),
-    ]);
-    const hiddenSquares = new Set<string>([...animTargets, ...S.anim.hidden]);
-    for (const sq of Object.keys(piecesMap).sort()) {
-      // Скрываем и исходную, и целевую клетку перетаскиваемой фигуры:
-      // так не будет дубля под фигурой до и после обновления FEN.
-      if (sq === dragSquare || sq === dragSource || hiddenSquares.has(sq)) continue;
-      drawPiece(ctx, piecesMap[sq], squareCenter(S, sq), s, dpr, 1, false);
-    }
+    if (!spinActive) {
+      const dragSource = drag ? drag.source : null;
+      const animTargets = new Set<string>([
+        ...S.anim.parts.map((p) => p.to),
+        ...S.anim.setupSlides.map((p) => p.to),
+      ]);
+      const hiddenSquares = new Set<string>([...animTargets, ...S.anim.hidden]);
+      for (const sq of Object.keys(piecesMap).sort()) {
+        // Скрываем и исходную, и целевую клетку перетаскиваемой фигуры:
+        // так не будет дубля под фигурой до и после обновления FEN.
+        if (sq === dragSquare || sq === dragSource || hiddenSquares.has(sq)) continue;
+        drawPiece(ctx, piecesMap[sq], squareCenter(S, sq), s, dpr, 1, false);
+      }
 
-    // 6.2. Полупрозрачный след фигуры на исходной клетке, пока она в руке.
-    if (drag && drag.ghost && drag.symbol) {
-      drawPiece(ctx, drag.symbol, squareCenter(S, drag.source), s, dpr, DRAG_GHOST_OPACITY, false);
-    }
+      // 6.2. Полупрозрачный след фигуры на исходной клетке, пока она в руке.
+      if (drag && drag.ghost && drag.symbol) {
+        drawPiece(ctx, drag.symbol, squareCenter(S, drag.source), s, dpr, DRAG_GHOST_OPACITY, false);
+      }
 
-    // 6.4. Проявление фигур при расстановке (fade-in).
-    if (S.anim.setupFades.length) {
-      const alpha = Math.max(0, Math.min(1, S.anim.fadeProgress));
-      if (alpha > 0) {
-        for (const part of S.anim.setupFades) {
-          drawPiece(ctx, part.symbol, squareCenter(S, part.square), s, dpr, alpha, false);
+      // 6.4. Проявление фигур при расстановке (fade-in).
+      if (S.anim.setupFades.length) {
+        const alpha = Math.max(0, Math.min(1, S.anim.fadeProgress));
+        if (alpha > 0) {
+          for (const part of S.anim.setupFades) {
+            drawPiece(ctx, part.symbol, squareCenter(S, part.square), s, dpr, alpha, false);
+          }
+        }
+      }
+
+      // 6.5. Плавно скользящие фигуры (ходы, отмена, расстановка).
+      // При активном GPU-слое ходовые фигуры уже анимируются в DOM через transform.
+      if (S.anim.parts.length && !animOverlayActive) {
+        const t = Math.max(0, Math.min(1, S.anim.progress));
+        for (const part of S.anim.parts) {
+          const start = squareCenter(S, part.from);
+          const end = squareCenter(S, part.to);
+          const center = { x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t };
+          drawPiece(ctx, part.symbol, center, s, dpr, 1, true, false);
+        }
+      }
+      if (S.anim.setupSlides.length) {
+        const t = Math.max(0, Math.min(1, S.anim.progress));
+        for (const part of S.anim.setupSlides) {
+          const center = {
+            x: (part.fromUnit.x + (part.toUnit.x - part.fromUnit.x) * t) * boardSide,
+            y: (part.fromUnit.y + (part.toUnit.y - part.fromUnit.y) * t) * boardSide,
+          };
+          drawPiece(ctx, part.symbol, center, s, dpr, 1, false, false);
         }
       }
     }
 
-    // 6.5. Плавно скользящие фигуры (ходы, отмена, расстановка).
-    // При активном GPU-слое ходовые фигуры уже анимируются в DOM через transform.
-    if (S.anim.parts.length && !animOverlayActive) {
-      const t = Math.max(0, Math.min(1, S.anim.progress));
-      for (const part of S.anim.parts) {
-        const start = squareCenter(S, part.from);
-        const end = squareCenter(S, part.to);
-        const center = { x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t };
-        drawPiece(ctx, part.symbol, center, s, dpr, 1, true, false);
-      }
-    }
-    if (S.anim.setupSlides.length) {
-      const t = Math.max(0, Math.min(1, S.anim.progress));
-      for (const part of S.anim.setupSlides) {
-        const center = {
-          x: (part.fromUnit.x + (part.toUnit.x - part.fromUnit.x) * t) * boardSide,
-          y: (part.fromUnit.y + (part.toUnit.y - part.fromUnit.y) * t) * boardSide,
-        };
-        drawPiece(ctx, part.symbol, center, s, dpr, 1, false, false);
-      }
-    }
-
     // 7. Координаты (кэшированный прозрачный слой).
-    if (!coordLayer || coordLayerKey !== layerKey) {
-      const built = buildCoordLayer(side, px, lightBase, darkBase);
-      if (built) {
-        coordLayer = built;
-        coordLayerKey = layerKey;
+    if (!spinActive) {
+      const coordKey = `${layerKey}|${S.orientation}`;
+      if (!coordLayer || coordLayerKey !== coordKey) {
+        const built = buildCoordLayer(side, px, lightBase, darkBase);
+        if (built) {
+          coordLayer = built;
+          coordLayerKey = coordKey;
+        }
       }
-    }
-    if (coordLayer) {
-      ctx.drawImage(coordLayer, 0, 0, px, px, 0, 0, side, side);
+      if (coordLayer) {
+        ctx.drawImage(coordLayer, 0, 0, px, px, 0, 0, side, side);
+      }
     }
 
     // 8. Стрелки лучших ходов.
@@ -2076,7 +2119,7 @@ function createController(
     }
 
     // 8.6. Круглый бейдж оценки хода.
-    drawBadge(ctx, s);
+    if (!spinActive) drawBadge(ctx, s);
 
     // 9. Перетаскиваемая фигура (запасной canvas-вариант, если DOM-узел ещё не готов).
     if (!drag && S.dragActive && dragSquare !== null) {
@@ -2100,11 +2143,106 @@ function createController(
     ctx.beginPath();
     ctx.roundRect(0.5, 0.5, side - 1, side - 1, 14);
     ctx.stroke();
+
+    if (!spinActive && spinOverlayDirty) {
+      const sctx = spinCanvas.getContext('2d');
+      if (sctx) sctx.clearRect(0, 0, spinCanvas.width, spinCanvas.height);
+      spinOverlayDirty = false;
+    }
   };
 
   function draw() {
     drawFn();
   }
+
+  // Отдельный слой на время поворота доски: клетки вращает CSS-transform
+  // родителя, а фигуры и координаты рисуются здесь вертикально в повёрнутых
+  // вокруг центра позициях — без «вверх ногами» и рывков.
+  const drawSpinOverlay = () => {
+    const spin = spinState;
+    if (!spin?.active) return;
+    const side = S.size;
+    if (side <= 2) return;
+    const dpr = window.devicePixelRatio || 1;
+    const px = Math.max(1, Math.round(side * dpr));
+    if (spinCanvas.width !== px || spinCanvas.height !== px) {
+      spinCanvas.width = px;
+      spinCanvas.height = px;
+    }
+    const ctx = spinCanvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, spinCanvas.width, spinCanvas.height);
+    const scale = px / side;
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    const s = side / 8;
+    const center = side / 2;
+    const cos = Math.cos(spin.angle);
+    const sin = Math.sin(spin.angle);
+    const rotatePt = (pt: Pt): Pt => {
+      const dx = pt.x - center;
+      const dy = pt.y - center;
+      return {
+        x: center + dx * cos - dy * sin,
+        y: center + dx * sin + dy * cos,
+      };
+    };
+
+    // Фигуры остаются вертикальными в каждой точке поворота.
+    const piecesMap = fenPieces(S.fen);
+    for (const sq of Object.keys(piecesMap).sort()) {
+      drawPiece(ctx, piecesMap[sq], rotatePt(squareCenter(S, sq)), s, dpr, 1, false, false);
+    }
+
+    // Координаты остаются на краях доски: сначала плавно растворяются (150 мс),
+    // в середине поворота значения меняются на перевёрнутые и плавно
+    // проявляются обратно (200 мс) — без мгновенного скачка текста.
+    const theme = get_board_theme(S.themeId);
+    const lightBase = luminance(theme.light);
+    const darkBase = luminance(theme.dark);
+    const elapsed = spin.progress * spin.duration;
+    const fadeOut = Math.max(0, Math.min(1, 1 - elapsed / 150));
+    const fadeIn = Math.max(
+      0,
+      Math.min(1, (elapsed - spin.duration / 2) / 200),
+    );
+    const drawCoords = (orientation: Color, alpha: number) => {
+      if (alpha <= 0.01) return;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      const coordSize = Math.max(9, Math.round(s * 0.155));
+      ctx.font = `700 ${coordSize}px "Segoe UI", sans-serif`;
+      const margin = Math.max(4, s * 0.075);
+      for (let file = 0; file < 8; file++) {
+        for (let rank = 0; rank < 8; rank++) {
+          const sq = `${FILES[file]}${rank + 1}`;
+          const r = squareRectFor(side, orientation, sq);
+          const lum = isLightSquare(sq) ? lightBase : darkBase;
+          ctx.fillStyle = lum > 0.42 ? 'rgba(58,78,69,0.8039)' : 'rgba(238,244,240,0.8039)';
+          const onBottomRow =
+            (orientation === 'w' && rank === 0) || (orientation === 'b' && rank === 7);
+          if (onBottomRow) {
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(FILES[file], r.x + r.w - margin, r.y + r.h - margin * 0.5);
+          }
+          const squareCol = orientation === 'w' ? file : 7 - file;
+          if (squareCol === 0) {
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'top';
+            ctx.fillText(String(rank + 1), r.x + margin, r.y + margin * 0.4);
+          }
+        }
+      }
+      ctx.restore();
+    };
+    drawCoords(spin.from, fadeOut);
+    if (elapsed >= spin.duration / 2) drawCoords(spin.to, fadeIn);
+    spinOverlayDirty = true;
+  };
 
   // ---- Публичный API виджета --------------------------------------------
   const setBoard: BoardHandle['setBoard'] = (
@@ -2317,6 +2455,107 @@ function createController(
     }
   };
 
+  const finishSpin = (applyTarget: boolean) => {
+    const st = spinState;
+    if (st?.raf) cancelAnimationFrame(st.raf);
+    spinState = null;
+    // Сначала меняем логическую ориентацию, затем в том же JS-кадре сбрасываем
+    // CSS-поворот и перерисовываем канвас — текстура и координаты обновляются
+    // синхронно, без промежуточного кадра со старой/перевёрнутой текстурой.
+    if (applyTarget && st) S.orientation = st.to;
+    if (st) S.interactive = st.wasInteractive;
+    rotor.classList.remove('board-spin-active');
+    rotor.style.transition = 'none';
+    rotor.style.transform = 'rotate(0deg)';
+    if (spinCanvas) {
+      const sctx = spinCanvas.getContext('2d');
+      if (sctx) sctx.clearRect(0, 0, spinCanvas.width, spinCanvas.height);
+      spinCanvas.style.opacity = '0';
+    }
+    spinOverlayDirty = false;
+    draw();
+    if (applyTarget && st?.onDone) st.onDone();
+  };
+
+  const spinTo: BoardHandle['spinTo'] = (orientation, durationMs = 500, onDone) => {
+    if (destroyed) return;
+    if (spinState?.active) finishSpin(true);
+    if (orientation === S.orientation) {
+      draw();
+      onDone?.();
+      return;
+    }
+    if (S.size <= 2) {
+      S.orientation = orientation;
+      draw();
+      onDone?.();
+      return;
+    }
+    stopAnimation();
+    finishDragVisual();
+    pendingDrop = null;
+    clearSelection();
+    S.hover = null;
+    updateCursor(null);
+    const wasInteractive = S.interactive;
+    S.interactive = false;
+
+    const duration = Math.max(1, durationMs);
+    spinState = {
+      active: true,
+      from: S.orientation,
+      to: orientation,
+      start: performance.now(),
+      duration,
+      angle: 0,
+      progress: 0,
+      raf: 0,
+      wasInteractive,
+      onDone,
+    };
+    rotor.classList.remove('board-spin-active');
+    rotor.style.transition = 'none';
+    rotor.style.transform = 'rotate(0deg)';
+    // Принудительный reflow, чтобы браузер запустил CSS-переход transform.
+    void rotor.offsetWidth;
+    rotor.style.transition = `transform ${duration}ms cubic-bezier(0.22, 1, 0.36, 1)`;
+    rotor.style.transform = 'rotate(180deg)';
+    rotor.classList.add('board-spin-active');
+    spinCanvas.style.opacity = '1';
+
+    draw();
+    drawSpinOverlay();
+
+    const tick = () => {
+      const st = spinState;
+      if (!st || !st.active) return;
+      const elapsed = performance.now() - st.start;
+      const t = Math.max(0, Math.min(1, elapsed / st.duration));
+      st.progress = t;
+      st.angle = easeCastle(t) * Math.PI;
+      drawSpinOverlay();
+      if (t < 1) st.raf = requestAnimationFrame(tick);
+      else finishSpin(true);
+    };
+    spinState.raf = requestAnimationFrame(tick);
+  };
+
+  const cancelSpin: BoardHandle['cancelSpin'] = () => {
+    if (spinState?.active) {
+      finishSpin(false);
+      return;
+    }
+    rotor.classList.remove('board-spin-active');
+    rotor.style.transition = 'none';
+    rotor.style.transform = 'rotate(0deg)';
+    if (spinCanvas) {
+      const sctx = spinCanvas.getContext('2d');
+      if (sctx) sctx.clearRect(0, 0, spinCanvas.width, spinCanvas.height);
+      spinCanvas.style.opacity = '0';
+    }
+    spinOverlayDirty = false;
+  };
+
   // ---- Размер ------------------------------------------------------------
   const resize = () => {
     const rect = wrap.getBoundingClientRect();
@@ -2350,6 +2589,8 @@ function createController(
       cancelAnimation,
       setTheme,
       setPieceStyle,
+      spinTo,
+      cancelSpin,
       setPositionStatus: (status) => {
         if (!status) {
           setPositionStatusView(null);
@@ -2377,6 +2618,12 @@ function createController(
     },
     destroy: () => {
       destroyed = true;
+      if (spinState?.raf) cancelAnimationFrame(spinState.raf);
+      spinState = null;
+      rotor.classList.remove('board-spin-active');
+      rotor.style.transition = 'none';
+      rotor.style.transform = 'rotate(0deg)';
+      if (spinCanvas) spinCanvas.style.opacity = '0';
       stopAnimRaf();
       clearAnimOverlay();
       finishDragVisual();
@@ -2412,7 +2659,9 @@ function BoardCanvasImpl({
   onAnimationFinished,
 }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
+  const rotorRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const spinCanvasRef = useRef<HTMLCanvasElement>(null);
   const animLayerRef = useRef<HTMLDivElement>(null);
   const dragLayerRef = useRef<HTMLDivElement>(null);
   const ctrlRef = useRef<(Controller & { setPromoChecker?: (fn: () => boolean) => void }) | null>(null);
@@ -2443,6 +2692,8 @@ function BoardCanvasImpl({
         pieceStyleRef.current = id;
         ctrlRef.current?.handle.setPieceStyle(id);
       },
+      spinTo: (...args) => ctrlRef.current?.handle.spinTo(...args),
+      cancelSpin: () => ctrlRef.current?.handle.cancelSpin(),
       setPositionStatus: (status: PositionStatus | null) => {
         ctrlRef.current?.handle.setPositionStatus(status);
       },
@@ -2455,12 +2706,16 @@ function BoardCanvasImpl({
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
     const wrap = wrapRef.current;
+    const rotor = rotorRef.current;
+    const spinCanvas = spinCanvasRef.current;
     const animLayer = animLayerRef.current;
     const dragLayer = dragLayerRef.current;
-    if (!canvas || !wrap || !animLayer || !dragLayer) return;
+    if (!canvas || !wrap || !rotor || !spinCanvas || !animLayer || !dragLayer) return;
     const ctrl = createController(
       canvas,
       wrap,
+      rotor,
+      spinCanvas,
       animLayer,
       dragLayer,
       callbacksRef,
@@ -2535,9 +2790,12 @@ function BoardCanvasImpl({
 
   return (
     <div className="board-wrap" ref={wrapRef} style={style}>
-      <canvas ref={canvasRef} className="board-canvas" />
-      <div className="board-anim-layer" ref={animLayerRef} />
-      <div className="board-drag-layer" ref={dragLayerRef} />
+      <div className="board-rotor" ref={rotorRef}>
+        <canvas ref={canvasRef} className="board-canvas" />
+        <div className="board-anim-layer" ref={animLayerRef} />
+        <div className="board-drag-layer" ref={dragLayerRef} />
+      </div>
+      <canvas ref={spinCanvasRef} className="board-spin-overlay" aria-hidden="true" />
       <div
         className={`board-position-status${positionStatus ? ' visible' : ''} board-position-status-${statusKind} ${statusPlacement === 'bottom' ? 'bottom-6' : 'top-6'}`}
         aria-hidden={positionStatus === null}

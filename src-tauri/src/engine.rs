@@ -31,6 +31,7 @@ pub const FALLBACK_ELO_MAX: i32 = 3190;
 /// Нижняя граница штатного UCI_Elo Stockfish; ниже неё сила ослабляется программно.
 pub const STOCKFISH_ELO_MIN: i32 = 1320;
 
+#[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // ---------------------------------------------------------------------------
@@ -88,7 +89,7 @@ impl EngineProc {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        #[cfg(windows)]
+        #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);

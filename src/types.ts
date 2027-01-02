@@ -2,6 +2,8 @@ export type Color = 'w' | 'b';
 
 export type AppMode = 'play' | 'review' | 'puzzles' | 'learn';
 
+export type GameMode = 'stockfish' | 'online' | 'local';
+
 export type CategoryKey = 'brilliant' | 'best' | 'excellent' | 'inaccuracy' | 'mistake' | 'blunder';
 
 export interface AnalysisLine {

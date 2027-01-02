@@ -268,6 +268,27 @@ pub fn default_engine_path(app: &AppHandle) -> String {
             return canonical_string(&candidate);
         }
     }
+    // Unix-системы: ищем системный stockfish в PATH и типичных каталогах пакетных менеджеров.
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut unix_candidates: Vec<PathBuf> = vec![
+            PathBuf::from("/usr/bin/stockfish"),
+            PathBuf::from("/usr/games/stockfish"),
+            PathBuf::from("/usr/local/bin/stockfish"),
+            PathBuf::from("/opt/homebrew/bin/stockfish"),
+            PathBuf::from("/opt/local/bin/stockfish"),
+        ];
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                unix_candidates.push(dir.join("stockfish"));
+            }
+        }
+        for candidate in unix_candidates {
+            if candidate.is_file() {
+                return canonical_string(&candidate);
+            }
+        }
+    }
     String::new()
 }
 

@@ -1,8 +1,9 @@
 import { useLayoutEffect, useRef, useState } from 'react';
-import type { AppMode } from '../types';
+import type { AppMode, GameMode } from '../types';
 
 interface HeaderProps {
   mode: AppMode;
+  gameMode: GameMode;
   onModeChange: (mode: AppMode) => void;
   engineText: string;
   engineColor: string;
@@ -17,6 +18,7 @@ interface HeaderProps {
 
 export function Header({
   mode,
+  gameMode,
   onModeChange,
   engineText,
   engineColor,
@@ -31,6 +33,12 @@ export function Header({
   const switchRef = useRef<HTMLDivElement>(null);
   const buttonRefs = useRef<Partial<Record<AppMode, HTMLButtonElement | null>>>({});
   const [indicator, setIndicator] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const playTabLabel =
+    gameMode === 'online'
+      ? 'Игра онлайн'
+      : gameMode === 'local'
+        ? 'Игра вдвоём'
+        : 'Игра со Stockfish';
 
   useLayoutEffect(() => {
     const box = switchRef.current;
@@ -96,7 +104,7 @@ export function Header({
           className={`mode-btn${mode === 'play' ? ' active' : ''}`}
           onClick={() => onModeChange('play')}
         >
-          Игра со Stockfish
+          {playTabLabel}
         </button>
         <button
           type="button"
